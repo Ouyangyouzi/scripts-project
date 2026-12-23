@@ -1,0 +1,40 @@
+{
+  "project": "脚本项目",
+  "repository": "Ouyangyouzi/scripts-project",
+  "branch": "main",
+  "greasyforkUser": "https://greasyfork.org/zh-CN/users/1424712",
+  "scripts": [
+    {
+      "slug": "ark-video-downloader",
+      "name": "ARK视频下载器",
+      "greasyforkId": 612380,
+      "localFile": "ARK视频下载器.js",
+      "script": "scripts/ark-video-downloader/ark-video-downloader.user.js",
+      "readme": "scripts/ark-video-downloader/README.md"
+    },
+    {
+      "slug": "jav-media-matcher",
+      "name": "JAV 媒体匹配助手",
+      "greasyforkId": 607111,
+      "localFile": "JAV媒体匹配助手.js",
+      "script": "scripts/jav-media-matcher/jav-media-matcher.user.js",
+      "readme": "scripts/jav-media-matcher/README.md"
+    },
+    {
+      "slug": "jav-laosiji-pro",
+      "name": "JAV老司机-魔改pro",
+      "greasyforkId": 605253,
+      "localFile": "JAV老司机-魔改pro.js",
+      "script": "scripts/jav-laosiji-pro/jav-laosiji-pro.user.js",
+      "readme": "scripts/jav-laosiji-pro/README.md"
+    },
+    {
+      "slug": "m3u8-downloader-pro",
+      "name": "M3U8 超级下载器 Pro",
+      "greasyforkId": 568496,
+      "localFile": "M3U8 超级下载器 Pro.js",
+      "script": "scripts/m3u8-downloader-pro/m3u8-downloader-pro.user.js",
+      "readme": "scripts/m3u8-downloader-pro/README.md"
+    }
+  ]
+}
