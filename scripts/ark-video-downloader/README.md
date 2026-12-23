@@ -7,3 +7,5 @@ ARK视频下载器：发现网页中的 M3U8 视频并下载或推送到 Ark-pus
 - 支持订阅下载与本地/后端下载记录管理
 
 推送、匹配与订阅功能需要配合 Ark-push 后端服务使用；脚本不包含任何后端地址或账号信息。
+
+说明：本脚本的源码与说明托管在 GitHub（https://github.com/Ouyangyouzi/scripts-project），更新后会自动同步到这里。
