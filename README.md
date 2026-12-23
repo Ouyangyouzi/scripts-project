@@ -8,7 +8,7 @@
 
 | 脚本 | GreasyFork | 源码 | 说明 |
 | --- | --- | --- | --- |
-| ARK视频下载器 | [612380](https://greasyfork.org/zh-CN/scripts/612380) | [ark-video-downloader.user.js](scripts/ark-video-downloader/ark-video-downloader.user.js) | [README](scripts/ark-video-downloader/README.md) |
+| ARK视频下载器 | [612380](https://greasyfork.org/zh-CN/scripts/612563) | [ark-video-downloader.user.js](scripts/ark-video-downloader/ark-video-downloader.user.js) | [README](scripts/ark-video-downloader/README.md) |
 | JAV 媒体匹配助手 | [607111](https://greasyfork.org/zh-CN/scripts/607111) | [jav-media-matcher.user.js](scripts/jav-media-matcher/jav-media-matcher.user.js) | [README](scripts/jav-media-matcher/README.md) |
 | JAV老司机-魔改pro | [605253](https://greasyfork.org/zh-CN/scripts/605253) | [jav-laosiji-pro.user.js](scripts/jav-laosiji-pro/jav-laosiji-pro.user.js) | [README](scripts/jav-laosiji-pro/README.md) |
 | M3U8 超级下载器 Pro | [568496](https://greasyfork.org/zh-CN/scripts/568496) | [m3u8-downloader-pro.user.js](scripts/m3u8-downloader-pro/m3u8-downloader-pro.user.js) | [README](scripts/m3u8-downloader-pro/README.md) |
