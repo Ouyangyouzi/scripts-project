@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.9
-// @description  v0.9 修复订阅下载弹窗打不开（立即用缓存设置打开并后台刷新，出错有提示）；推送/订阅文件夹匹配合并为一次后端请求并加短缓存，候选词点击即时高亮与秒回，预览结果 60 秒内复用
+// @version      0.10
+// @description  v0.10 订阅弹窗不再被后端慢响应卡住（缓存立即打开，后端繁忙/超时也照常弹窗，设置读取失败不再误判为未配置）；作者匹配先只查作者名（不再带短片段拖慢后端），匹配请求超时自动重试一次，预览单飞防重复爬取
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -805,7 +805,13 @@
             const cacheKey = JSON.stringify([arr, Number.isFinite(aid) ? aid : 0, opt.ignoreScope ? 1 : 0, opt.scopeMode || '', opt.volume || null]);
             const hit = this._matchCache.get(cacheKey);
             if (hit && Date.now() - hit.ts < 30000) return hit.data;
-            const data = await this.call('POST', '/api/downloader/match-folders', payload);
+            let data = null;
+            try {
+                data = await this.call('POST', '/api/downloader/match-folders', payload);
+            } catch (err) {
+                // 后端繁忙/偶发超时时自动再试一次，避免“匹配半天最后匹配不到”。
+                data = await this.call('POST', '/api/downloader/match-folders', payload);
+            }
             try {
                 this._matchCache.set(cacheKey, { ts: Date.now(), data });
                 if (this._matchCache.size > 80) this._matchCache.delete(this._matchCache.keys().next().value);
@@ -3165,28 +3171,34 @@
         setDownloadManager(manager) { this.downloadManager = manager; this.updateSummary?.(); }
 
         init() {
-            this.createContainer();
-            this.createFloatingButton();
-            this.createSubFloatingButton();
-            this.createPanel();
-            this.injectStyles();
-            this.createSettingsPanel();
-            this.createPushModal();
-            this.createMatchModal();
-            this.injectMatchStyles();
-            this.createSubscriptionModal();
-            this.createFolderPickerModal();
-            this.createPlayerModal();
-            this.injectAccentTheme();
-            this.injectArkTheme();
-            this.injectLightTheme();
-            this.initTheme();
+            // 每个组件单独 try/catch：任何一个组件初始化出错时，其余组件（尤其是 bindEvents 里的按钮绑定）仍然正常可用。
+            const safe = (name, fn) => {
+                try { fn(); } catch (err) {
+                    try { console.error('[ARK视频下载器] 初始化失败(' + name + ')：', err); } catch (_) {}
+                }
+            };
+            safe('createContainer', () => this.createContainer());
+            safe('createFloatingButton', () => this.createFloatingButton());
+            safe('createSubFloatingButton', () => this.createSubFloatingButton());
+            safe('createPanel', () => this.createPanel());
+            safe('injectStyles', () => this.injectStyles());
+            safe('createSettingsPanel', () => this.createSettingsPanel());
+            safe('createPushModal', () => this.createPushModal());
+            safe('createMatchModal', () => this.createMatchModal());
+            safe('injectMatchStyles', () => this.injectMatchStyles());
+            safe('createSubscriptionModal', () => this.createSubscriptionModal());
+            safe('createFolderPickerModal', () => this.createFolderPickerModal());
+            safe('createPlayerModal', () => this.createPlayerModal());
+            safe('injectAccentTheme', () => this.injectAccentTheme());
+            safe('injectArkTheme', () => this.injectArkTheme());
+            safe('injectLightTheme', () => this.injectLightTheme());
+            safe('initTheme', () => this.initTheme());
             this.recordTab = Utils.getConfig().defaultRecordTab === 'backend' ? 'backend' : 'local';
-            this.bindEvents();
-            this.bindOutsideClose();
-            this.syncPinLastFolderAuthor();
-            this.container.style.display = 'none';
-            this.floatingButton.style.display = 'none';
+            safe('bindEvents', () => this.bindEvents());
+            safe('bindOutsideClose', () => this.bindOutsideClose());
+            safe('syncPinLastFolderAuthor', () => this.syncPinLastFolderAuthor());
+            if (this.container) this.container.style.display = 'none';
+            if (this.floatingButton) this.floatingButton.style.display = 'none';
             if (this.subFloatingButton) this.subFloatingButton.style.display = 'none';
         }
 
@@ -3368,7 +3380,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.9</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.10</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4103,7 +4115,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.9 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.10 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -7183,8 +7195,12 @@
                     configured: !!(d && d.configured),
                     default_target: (d && d.default_target) || null
                 });
-            } catch (_) {
-                this.subSettings = { configured: false, default_target: null };
+            } catch (err) {
+                // 后端繁忙/超时不能让“已配置”的缓存被清成“未配置”（否则点订阅下载会被误判成首次使用）。
+                try { console.warn('[ARK视频下载器] 读取订阅设置失败：' + ((err && err.message) || err)); } catch (_) {}
+                if (!this.subSettings || typeof this.subSettings !== 'object') {
+                    this.subSettings = { configured: false, default_target: null };
+                }
             }
             this.updateSubAddButton();
             return this.subSettings;
@@ -7651,24 +7667,30 @@
                         ? st.titleGroups
                         : (Array.isArray(st.matchGroups) ? st.matchGroups : []);
                     const fallback = groups.length ? groups : ((st.prefixes || []).map(x => [x]));
-                    // 把所有回退关键词合并成一次请求（不再每个分组串行请求一次）。
-                    const allKws = [];
-                    fallback.forEach(grp => {
-                        (grp || []).forEach(k => {
+                    // 先按第一个分组的标题关键词查一次（通常一次就中），没中再把其余分组的关键词合并成一次请求。
+                    const flat = (gl) => {
+                        const outList = [];
+                        (gl || []).forEach(grp => (grp || []).forEach(k => {
                             const v = String(k || '').trim();
-                            if (v && !(authorName && v === authorName) && !allKws.includes(v)) allKws.push(v);
-                        });
-                    });
-                    if (allKws.length) {
-                        const res = await Backend.matchFolders(allKws);
+                            if (v && !(authorName && v === authorName) && !outList.includes(v)) outList.push(v);
+                        }));
+                        return outList;
+                    };
+                    const firstKws = flat(fallback.slice(0, 1));
+                    const restKws = flat(fallback.slice(1)).filter(k => !firstKws.includes(k));
+                    const tryKws = async (kws) => {
+                        if (!kws.length) return;
+                        const res = await Backend.matchFolders(kws);
                         if (this.subState !== st || seq !== st.matchSeq) return;
                         const items = Array.isArray(res && res.items) ? res.items : [];
                         if (items.length) {
                             found = items;
                             const mp = String((items[0] && items[0].matched_prefix) || '').trim();
-                            foundPrefix = (mp && allKws.includes(mp)) ? mp : allKws[0];
+                            foundPrefix = (mp && kws.includes(mp)) ? mp : kws[0];
                         }
-                    }
+                    };
+                    await tryKws(firstKws);
+                    if (!found.length && this.subState === st && seq === st.matchSeq) await tryKws(restKws);
                 }
                 if (this.subState !== st || seq !== st.matchSeq) return;
                 if (foundPrefix) {
@@ -8445,11 +8467,27 @@
                 this.showToast('当前页面不是作者主页，请在作者主页打开悬浮窗后添加订阅', 3200);
                 return;
             }
-            // 先用后台轮询缓存里的订阅设置立即打开弹窗（不等网络请求）；只有缓存显示还没配置默认文件夹时才向后端确认一次。
+            // 先用后台轮询缓存里的订阅设置立即打开弹窗（不等网络请求）；只有缓存里明确没有配置时才向后端确认一次。
             if (!this.subSettings || typeof this.subSettings !== 'object') this.subSettings = { configured: false, default_target: null };
             if (!this.subSettings.configured) {
-                await this.loadSubSettings();
-                if (!this.subSettings.configured) {
+                // 最多等 2.5 秒：后端繁忙/超时也照常打开订阅弹窗（不能点了没反应），只有后端明确答复“未配置默认文件夹”时才弹首次设置窗口。
+                let explicitUnconfigured = false;
+                try {
+                    const d = await Promise.race([
+                        Backend.getSubscriptionSettings(),
+                        new Promise((_, rej) => setTimeout(() => rej(new Error('等待后端订阅设置超时')), 2500))
+                    ]);
+                    if (d && typeof d === 'object') {
+                        this.subSettings = Object.assign({}, this.subSettings, d, {
+                            configured: !!d.configured,
+                            default_target: d.default_target || null
+                        });
+                        explicitUnconfigured = !d.configured;
+                    }
+                } catch (err) {
+                    try { console.warn('[ARK视频下载器] 打开订阅弹窗前确认订阅设置失败：' + ((err && err.message) || err)); } catch (_) {}
+                }
+                if (explicitUnconfigured && !this.subSettings.configured) {
                     if (this.subModal && this.subModal.style.display === 'flex') this.subModal.style.display = 'none';
                     this.openDefaultFolderDialog('add');
                     return;
@@ -8924,13 +8962,23 @@
             st.titleGroups = [];
             st.matchGroups = [];
             try {
-                // 同一个作者主页 60 秒内复用上次预览结果：反复开关订阅弹窗时不重复让后端整页爬取（后端很忙时也不会越点越慢）。
+                // 同一个作者主页 60 秒内复用上次预览结果；同一地址正在预览时复用在途请求（单飞），
+                // 反复开关订阅弹窗 / 连点按钮都不会让后端重复整页爬取。
                 const cache = this._subPreviewCache;
                 const useCache = !isSearch && !force && !!cache && cache.url === st.authorUrl && (Date.now() - cache.ts) < 60000;
-                const res = useCache
-                    ? cache.data
-                    : (isSearch ? await Backend.previewSubscriptionSearch(st.keyword, st.keywordCrawlerId) : await Backend.previewSubscription(st.authorUrl));
-                if (!isSearch && res && !useCache) this._subPreviewCache = { url: st.authorUrl, ts: Date.now(), data: res };
+                let res = useCache ? cache.data : null;
+                if (!res) {
+                    if (!this._subPreviewPending) this._subPreviewPending = {};
+                    const pkey = isSearch ? ('search|' + st.keyword + '|' + st.keywordCrawlerId) : ('author|' + st.authorUrl);
+                    let pending = this._subPreviewPending[pkey];
+                    if (!pending) {
+                        pending = (isSearch ? Backend.previewSubscriptionSearch(st.keyword, st.keywordCrawlerId) : Backend.previewSubscription(st.authorUrl))
+                            .finally(() => { try { if (this._subPreviewPending && this._subPreviewPending[pkey] === pending) delete this._subPreviewPending[pkey]; } catch (_) {} });
+                        this._subPreviewPending[pkey] = pending;
+                    }
+                    res = await pending;
+                    if (!isSearch && res) this._subPreviewCache = { url: st.authorUrl, ts: Date.now(), data: res };
+                }
                 if (this.subState !== st || seq !== st.previewSeq) return;
                 const pv = (res && res.preview) || {};
                 st.preview = pv;
@@ -10212,42 +10260,44 @@
             return rank - Math.min(depth, 8) * 2;
         }
 
-        // 作者名优先检索：完整作者名 + 作者名片段合并成一次 match-folders 请求（后端按多个前缀匹配），
-        // 再用与后端一致的 actorNameHit 规则过滤，保证「善良小姨子」能命中「善良的小姨子」这类文件夹。
+        // 作者名优先检索：先只按作者名本身（1 个很短的关键词，命中即止，和 0.7 一样快），
+        // 没命中再退回作者名片段模糊匹配；最后用与后端一致的 actorNameHit 规则过滤，保证「善良小姨子」能命中「善良的小姨子」。
         async searchAuthorFolders(author, opts) {
             const name = String(author || '').trim();
             const out = { items: [], queries: [] };
             if (!name) return out;
             const opt = opts || {};
-            const queries = [];
-            const seenQ = new Set();
-            const addQ = (q) => {
-                const v = String(q || '').trim();
-                if (!v || seenQ.has(v)) return;
-                seenQ.add(v);
-                queries.push(v);
-            };
             const keywords = Utils.authorMatchKeywords(name);
-            keywords.forEach(addQ);
-            if (opt.fuzzy !== false) Utils.authorSearchFragments(keywords[0] || name).forEach(addQ);
-            out.queries = queries.slice();
-            if (!queries.length) return out;
-            let res = null;
-            try { res = await Backend.matchFolders(queries); } catch (_) { res = null; }
-            if (!res || !Array.isArray(res.items) || !res.items.length) return out;
+            const primary = keywords.slice();
+            const fragments = opt.fuzzy === false ? [] : Utils.authorSearchFragments(keywords[0] || name)
+                .filter(x => !primary.includes(x));
             const byKey = new Map();
-            res.items.forEach(it => {
-                if (!this.folderMatchesAuthor(it, name)) return;
-                const t = this.normalizePushTarget(it);
-                if (!t) return;
-                const key = t.account_id + '|' + (t.path || '').toLowerCase();
-                if (byKey.has(key)) return;
-                const copy = Object.assign({}, it);
-                copy.matched_prefix = name;
-                copy.author_match = true;
-                copy._author_rank = this.authorFolderRank(it, name);
-                byKey.set(key, copy);
-            });
+            const collect = (res) => {
+                if (!res || !Array.isArray(res.items) || !res.items.length) return false;
+                let hit = false;
+                res.items.forEach(it => {
+                    if (!this.folderMatchesAuthor(it, name)) return;
+                    const t = this.normalizePushTarget(it);
+                    if (!t) return;
+                    hit = true;
+                    const key = t.account_id + '|' + (t.path || '').toLowerCase();
+                    if (byKey.has(key)) return;
+                    const copy = Object.assign({}, it);
+                    copy.matched_prefix = name;
+                    copy.author_match = true;
+                    copy._author_rank = this.authorFolderRank(it, name);
+                    byKey.set(key, copy);
+                });
+                return hit;
+            };
+            const tryQuery = async (list) => {
+                if (!list.length) return false;
+                out.queries.push(...list);
+                let res = null;
+                try { res = await Backend.matchFolders(list); } catch (_) { res = null; }
+                return collect(res);
+            };
+            if (!(await tryQuery(primary))) await tryQuery(fragments);
             out.items = Array.from(byKey.values()).sort((a, b) =>
                 (Number(b._author_rank) || 0) - (Number(a._author_rank) || 0)
                 || (Number(b.score) || 0) - (Number(a.score) || 0)
@@ -14316,7 +14366,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.9 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
+        console.log('ARK视频下载器 v0.10 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
