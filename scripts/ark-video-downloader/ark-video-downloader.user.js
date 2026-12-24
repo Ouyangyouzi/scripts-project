@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.8
-// @description  v0.8 推送弹窗同时显示作者关键词与标题关键词候选（点击标题候选可按标题前缀匹配）；「添加订阅」弹窗对齐后端订阅页并实时读取后端数据（作者主页/关键词订阅、补齐漏下作品、保存分辨率、订阅文件夹、一级分类改名、爬虫模式与匹配规则）
+// @version      0.9
+// @description  v0.9 修复订阅下载弹窗打不开（立即用缓存设置打开并后台刷新，出错有提示）；推送/订阅文件夹匹配合并为一次后端请求并加短缓存，候选词点击即时高亮与秒回，预览结果 60 秒内复用
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -788,6 +788,9 @@
             this.saveConfig({ lastPushTarget: t });
             return t;
         },
+        clearMatchCache() {
+            try { if (this._matchCache) this._matchCache.clear(); } catch (_) {}
+        },
         async matchFolders(prefixes, accountId, options) {
             const arr = (Array.isArray(prefixes) ? prefixes : [prefixes]).map(x => String(x || '').trim()).filter(Boolean);
             const payload = { prefixes: arr, limit: 40 };
@@ -797,7 +800,17 @@
             if (opt.ignoreScope) payload.ignore_scope = true;
             else if (opt.scopeMode) payload.scope_mode = String(opt.scopeMode);
             if (opt.volume) payload.volume = opt.volume;
-            return this.call('POST', '/api/downloader/match-folders', payload);
+            // 短缓存（30 秒）：反复点同一个关键词候选 / 刷新弹窗时不重复请求后端，点击秒回。
+            if (!this._matchCache) this._matchCache = new Map();
+            const cacheKey = JSON.stringify([arr, Number.isFinite(aid) ? aid : 0, opt.ignoreScope ? 1 : 0, opt.scopeMode || '', opt.volume || null]);
+            const hit = this._matchCache.get(cacheKey);
+            if (hit && Date.now() - hit.ts < 30000) return hit.data;
+            const data = await this.call('POST', '/api/downloader/match-folders', payload);
+            try {
+                this._matchCache.set(cacheKey, { ts: Date.now(), data });
+                if (this._matchCache.size > 80) this._matchCache.delete(this._matchCache.keys().next().value);
+            } catch (_) {}
+            return data;
         },
         async listDirs(accountId, parentId, path) {
             return this.call('POST', '/api/litepan/list', {
@@ -3355,7 +3368,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.8</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.9</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4090,7 +4103,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.8 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.9 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -6515,6 +6528,7 @@
             q('#m3u8-push-refresh').addEventListener('click', () => {
                 const p = this.pushState;
                 if (!p) return;
+                Backend.clearMatchCache();
                 this.matchPushFolders({ auto: true });
             });
             q('#m3u8-push-manual-toggle').addEventListener('click', () => {
@@ -6950,13 +6964,13 @@
                 if (!btn || btn.disabled) return;
                 this.subSwitchSource(String(btn.dataset.subSource || 'author'));
             });
-            q('#m3u8-sub-url-load').addEventListener('click', () => this.subRunPreview());
+            q('#m3u8-sub-url-load').addEventListener('click', () => this.subRunPreview(true));
             q('#m3u8-sub-url').addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') { e.preventDefault(); this.subRunPreview(); }
+                if (e.key === 'Enter') { e.preventDefault(); this.subRunPreview(true); }
             });
-            q('#m3u8-sub-keyword-preview').addEventListener('click', () => this.subRunPreview());
+            q('#m3u8-sub-keyword-preview').addEventListener('click', () => this.subRunPreview(true));
             q('#m3u8-sub-keyword').addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') { e.preventDefault(); this.subRunPreview(); }
+                if (e.key === 'Enter') { e.preventDefault(); this.subRunPreview(true); }
             });
             q('#m3u8-sub-keyword-crawler').addEventListener('change', () => this.subUpdateKeywordHint());
             q('#m3u8-sub-modes').addEventListener('click', (e) => {
@@ -7021,7 +7035,7 @@
                 this.subRenderTargetBox();
                 this.subUpdateStyleControls();
             });
-            q('#m3u8-sub-match-refresh').addEventListener('click', () => this.subAutoMatch());
+            q('#m3u8-sub-match-refresh').addEventListener('click', () => { Backend.clearMatchCache(); this.subAutoMatch(); });
             q('#m3u8-sub-prefixes').addEventListener('click', (e) => {
                 const btn = e.target.closest('[data-prefix-idx]');
                 const st = this.subState;
@@ -7637,18 +7651,22 @@
                         ? st.titleGroups
                         : (Array.isArray(st.matchGroups) ? st.matchGroups : []);
                     const fallback = groups.length ? groups : ((st.prefixes || []).map(x => [x]));
-                    for (const grp of fallback) {
-                        if (this.subState !== st || seq !== st.matchSeq) return;
-                        if (!grp || !grp.length) continue;
-                        const kws = grp.filter(k => !(authorName && k === authorName));
-                        if (!kws.length) continue;
-                        const res = await Backend.matchFolders(kws);
+                    // 把所有回退关键词合并成一次请求（不再每个分组串行请求一次）。
+                    const allKws = [];
+                    fallback.forEach(grp => {
+                        (grp || []).forEach(k => {
+                            const v = String(k || '').trim();
+                            if (v && !(authorName && v === authorName) && !allKws.includes(v)) allKws.push(v);
+                        });
+                    });
+                    if (allKws.length) {
+                        const res = await Backend.matchFolders(allKws);
                         if (this.subState !== st || seq !== st.matchSeq) return;
                         const items = Array.isArray(res && res.items) ? res.items : [];
                         if (items.length) {
                             found = items;
-                            foundPrefix = (items[0] && items[0].matched_prefix) || kws[0] || '';
-                            break;
+                            const mp = String((items[0] && items[0].matched_prefix) || '').trim();
+                            foundPrefix = (mp && allKws.includes(mp)) ? mp : allKws[0];
                         }
                     }
                 }
@@ -8415,6 +8433,8 @@
         }
 
         async openSubscriptionDialog() {
+            try {
+            if (!this.subModal) { try { this.createSubscriptionModal(); } catch (_) {} }
             if (!Backend.isConfigured()) {
                 this.showToast('请先在设置中配置后端地址并登录或填写 API Key', 3200);
                 this.openSettings();
@@ -8425,11 +8445,15 @@
                 this.showToast('当前页面不是作者主页，请在作者主页打开悬浮窗后添加订阅', 3200);
                 return;
             }
-            await this.loadSubSettings();
+            // 先用后台轮询缓存里的订阅设置立即打开弹窗（不等网络请求）；只有缓存显示还没配置默认文件夹时才向后端确认一次。
+            if (!this.subSettings || typeof this.subSettings !== 'object') this.subSettings = { configured: false, default_target: null };
             if (!this.subSettings.configured) {
-                if (this.subModal && this.subModal.style.display === 'flex') this.subModal.style.display = 'none';
-                this.openDefaultFolderDialog('add');
-                return;
+                await this.loadSubSettings();
+                if (!this.subSettings.configured) {
+                    if (this.subModal && this.subModal.style.display === 'flex') this.subModal.style.display = 'none';
+                    this.openDefaultFolderDialog('add');
+                    return;
+                }
             }
             const settings = this.subSettings || {};
             const st = {
@@ -8529,6 +8553,35 @@
             this.subLoadKeywordCrawlers(st);
             this.subRefreshFolders(st);
             this.subRunPreview();
+            // 后台刷新一次订阅设置（全局保存分辨率 / 默认文件夹 / 订阅文件夹 / 一级分类历史），有变化就更新到弹窗。
+            this.loadSubSettings().then(() => {
+                if (this.subState !== st) return;
+                const s = this.subSettings || {};
+                st.globalResolution = String(s.resolution || '');
+                st.globalResolutionLabel = String(s.resolution_label || '');
+                this.subUpdateResolutionHint();
+                if (s.default_target && s.default_target.account_id) {
+                    const dh = q('#m3u8-sub-default-hint');
+                    if (dh) dh.textContent = '默认文件夹：' + this.subDefaultLabel() + '（匹配不到时自动保存到这里）';
+                }
+                if (Array.isArray(s.style_history)) {
+                    st.styleList = s.style_history.slice();
+                    this.subRenderStyleList();
+                }
+                if (Array.isArray(s.folder_targets) && s.folder_targets.length) {
+                    const next = s.folder_targets.slice();
+                    if (!next.some(t => t && t.is_default) && s.default_target && s.default_target.account_id) {
+                        next.unshift(Object.assign({}, s.default_target, { is_default: true }));
+                    }
+                    st.folders = next;
+                    if (!st.baseTarget) {
+                        const def = st.folders.find(t => t && t.is_default) || st.folders[0];
+                        if (def) st.baseTarget = this.subNormalizeTarget(def);
+                    }
+                    this.subRenderBaseList(st);
+                    this.subRenderTargetBox();
+                }
+            }).catch(() => {});
             (async () => {
                 try {
                     const s = await Backend.getSettings();
@@ -8543,6 +8596,10 @@
                     if (this.subState === st) q('#m3u8-sub-scope-hint').textContent = '匹配范围：沿用后端 M3U8 推送设置中的自动文件夹匹配搜索范围';
                 }
             })();
+            } catch (err) {
+                try { console.error('[ARK视频下载器] 打开订阅弹窗失败', err); } catch (_) {}
+                this.showToast('打开订阅弹窗失败：' + ((err && err.message) || err), 3600);
+            }
         }
 
         subSwitchSource(source) {
@@ -8820,7 +8877,7 @@
             }
         }
 
-        async subRunPreview() {
+        async subRunPreview(force) {
             const st = this.subState;
             if (!st || !this.subModal) return;
             const q = sel => this.subModal.querySelector(sel);
@@ -8867,9 +8924,13 @@
             st.titleGroups = [];
             st.matchGroups = [];
             try {
-                const res = isSearch
-                    ? await Backend.previewSubscriptionSearch(st.keyword, st.keywordCrawlerId)
-                    : await Backend.previewSubscription(st.authorUrl);
+                // 同一个作者主页 60 秒内复用上次预览结果：反复开关订阅弹窗时不重复让后端整页爬取（后端很忙时也不会越点越慢）。
+                const cache = this._subPreviewCache;
+                const useCache = !isSearch && !force && !!cache && cache.url === st.authorUrl && (Date.now() - cache.ts) < 60000;
+                const res = useCache
+                    ? cache.data
+                    : (isSearch ? await Backend.previewSubscriptionSearch(st.keyword, st.keywordCrawlerId) : await Backend.previewSubscription(st.authorUrl));
+                if (!isSearch && res && !useCache) this._subPreviewCache = { url: st.authorUrl, ts: Date.now(), data: res };
                 if (this.subState !== st || seq !== st.previewSeq) return;
                 const pv = (res && res.preview) || {};
                 st.preview = pv;
@@ -9082,6 +9143,7 @@
                 this.showToast((isSearch
                     ? '已添加关键词订阅：' + (it.keyword || it.author_name || keyword || '关键词')
                     : '已添加订阅：' + (it.author_name || url || '作者')) + '（默认未启用，请点击「启用」开始自动下载）', 3800);
+                this._subPreviewCache = null;
                 this.closeSubModal();
                 this.refreshSubscriptions();
             } catch (err) {
@@ -9903,6 +9965,8 @@
                 const pref = p.prefixes[Number(btn.dataset.prefixIdx)];
                 if (!pref || pref === p.activePrefix) return;
                 p.activePrefix = pref;
+                // 点击后立即高亮选中的候选词，再发匹配请求（结果返回前也能看到已切换）。
+                this.renderPushPrefixes();
                 this.matchPushFolders({ auto: false });
             }));
         }
@@ -10148,8 +10212,8 @@
             return rank - Math.min(depth, 8) * 2;
         }
 
-        // 作者名优先检索：先完整作者名，再作者名片段（后端按子串/拼音匹配），最后用与后端一致的
-        // actorNameHit 规则过滤，保证「善良小姨子」能命中「善良的小姨子」这类文件夹。
+        // 作者名优先检索：完整作者名 + 作者名片段合并成一次 match-folders 请求（后端按多个前缀匹配），
+        // 再用与后端一致的 actorNameHit 规则过滤，保证「善良小姨子」能命中「善良的小姨子」这类文件夹。
         async searchAuthorFolders(author, opts) {
             const name = String(author || '').trim();
             const out = { items: [], queries: [] };
@@ -10166,28 +10230,24 @@
             const keywords = Utils.authorMatchKeywords(name);
             keywords.forEach(addQ);
             if (opt.fuzzy !== false) Utils.authorSearchFragments(keywords[0] || name).forEach(addQ);
+            out.queries = queries.slice();
+            if (!queries.length) return out;
+            let res = null;
+            try { res = await Backend.matchFolders(queries); } catch (_) { res = null; }
+            if (!res || !Array.isArray(res.items) || !res.items.length) return out;
             const byKey = new Map();
-            for (const q of queries) {
-                out.queries.push(q);
-                let res = null;
-                try { res = await Backend.matchFolders([q]); } catch (_) { res = null; }
-                if (!res || !Array.isArray(res.items) || !res.items.length) continue;
-                let hit = false;
-                res.items.forEach(it => {
-                    if (!this.folderMatchesAuthor(it, name)) return;
-                    const t = this.normalizePushTarget(it);
-                    if (!t) return;
-                    hit = true;
-                    const key = t.account_id + '|' + (t.path || '').toLowerCase();
-                    if (byKey.has(key)) return;
-                    const copy = Object.assign({}, it);
-                    copy.matched_prefix = name;
-                    copy.author_match = true;
-                    copy._author_rank = this.authorFolderRank(it, name);
-                    byKey.set(key, copy);
-                });
-                if (hit) break;
-            }
+            res.items.forEach(it => {
+                if (!this.folderMatchesAuthor(it, name)) return;
+                const t = this.normalizePushTarget(it);
+                if (!t) return;
+                const key = t.account_id + '|' + (t.path || '').toLowerCase();
+                if (byKey.has(key)) return;
+                const copy = Object.assign({}, it);
+                copy.matched_prefix = name;
+                copy.author_match = true;
+                copy._author_rank = this.authorFolderRank(it, name);
+                byKey.set(key, copy);
+            });
             out.items = Array.from(byKey.values()).sort((a, b) =>
                 (Number(b._author_rank) || 0) - (Number(a._author_rank) || 0)
                 || (Number(b.score) || 0) - (Number(a.score) || 0)
@@ -10317,13 +10377,15 @@
                     if (foundPrefix) p.activePrefix = foundPrefix;
                 } else {
                     matchEl.textContent = opts.auto ? '正在按作品标题前缀自动匹配后端文件夹…' : ('正在按标题关键词「' + p.activePrefix + '」匹配后端文件夹…');
-                    for (const prefix of list) {
-                        if (seq !== p.searchSeq) return;
-                        const res = await Backend.matchFolders([prefix]);
-                        if (seq !== p.searchSeq) return;
-                        if (Array.isArray(res.errors) && res.errors.length) matchErrors = res.errors;
-                        const got = Array.isArray(res.items) ? res.items : [];
-                        if (got.length) { items = got; foundPrefix = prefix; break; }
+                    // 一次请求把所有标题前缀发给后端（不再逐个前缀串行请求），有结果就取匹配到的前缀。
+                    const res = await Backend.matchFolders(list);
+                    if (seq !== p.searchSeq) return;
+                    if (Array.isArray(res.errors) && res.errors.length) matchErrors = res.errors;
+                    const got = Array.isArray(res.items) ? res.items : [];
+                    if (got.length) {
+                        items = got;
+                        const mp = String((got[0] && got[0].matched_prefix) || '').trim();
+                        foundPrefix = (mp && list.includes(mp)) ? mp : list[0];
                     }
                     if (seq !== p.searchSeq) return;
                     if (foundPrefix) p.activePrefix = foundPrefix;
@@ -14254,7 +14316,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.8 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
+        console.log('ARK视频下载器 v0.9 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
