@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.7
-// @description  v0.7 扩充嗅探规则（参考 cat-catch：内联脚本 m3u8 链接、XHR/fetch 响应内容识别 #EXTM3U 清单与 JSON 里的清晰度地址、Resource Timing 补漏、<source> 扫描），同视频同清晰度去重，页面刷新后先用页面画质清单显示悬浮窗
+// @version      0.8
+// @description  v0.8 推送弹窗同时显示作者关键词与标题关键词候选（点击标题候选可按标题前缀匹配）；「添加订阅」弹窗对齐后端订阅页并实时读取后端数据（作者主页/关键词订阅、补齐漏下作品、保存分辨率、订阅文件夹、一级分类改名、爬虫模式与匹配规则）
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -890,6 +890,24 @@
         },
         async previewSubscription(url) {
             return this.call('POST', '/api/subscriptions/preview', { url });
+        },
+        async previewSubscriptionSearch(keyword, crawlerId) {
+            return this.call('POST', '/api/subscriptions/preview', { source: 'search', keyword, crawler_id: crawlerId || '' });
+        },
+        async listCrawlers() {
+            return this.call('GET', '/api/crawlers');
+        },
+        async getSubscriptionFolders() {
+            return this.call('GET', '/api/subscriptions/folders');
+        },
+        async setSubscriptionFolderDefault(target) {
+            return this.call('POST', '/api/subscriptions/folders', { action: 'default', target });
+        },
+        async addSubscriptionFolder(target) {
+            return this.call('POST', '/api/subscriptions/folders', { action: 'add', target });
+        },
+        async removeSubscriptionFolder(target) {
+            return this.call('POST', '/api/subscriptions/folders', { action: 'remove', target });
         },
         async createSubscription(payload) {
             return this.call('POST', '/api/subscriptions', payload);
@@ -3337,7 +3355,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.7</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.8</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4072,7 +4090,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.7 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.8 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -6774,6 +6792,32 @@
                     + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-push-manual{gap:5px}"
                     + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-push-foot{padding:7px 12px 9px}"
                     + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-push-foot .m3u8-push-btn{height:28px;padding:0 12px;font-size:11px}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-source{display:flex;flex-direction:column;gap:5px}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-tabs{display:flex;gap:5px;align-items:center}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-tab{height:26px;padding:0 12px;border:1px solid rgba(148,163,184,.24);border-radius:8px;background:rgba(255,255,255,.03);color:#cbd5e1;font-size:10.5px;font-weight:650;cursor:pointer;font-family:inherit;transition:border-color .15s,background .15s,color .15s}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-tab:hover{border-color:rgba(129,140,248,.5);background:rgba(99,102,241,.12)}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-tab.on{border-color:rgba(129,140,248,.82);background:linear-gradient(135deg,rgba(99,102,241,.3),rgba(79,70,229,.18));color:#fff}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-tab:disabled{opacity:.55;cursor:not-allowed}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-field-label{font-size:10px;color:#a5b4fc;font-weight:650}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-url-row{display:flex;gap:6px;align-items:center}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-url-row input,"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-url-row select{flex:1;min-width:0;height:28px;padding:0 8px;border:1px solid rgba(148,163,184,.24);border-radius:8px;background:rgba(8,12,24,.55);color:#e2e8f0;font-size:10.5px;outline:none;font-family:inherit;box-sizing:border-box}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-url-row select{flex:0 0 148px}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-url-row .m3u8-push-btn{height:28px !important;padding:0 10px !important;font-size:10.5px !important;flex:none}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-select{width:100%;height:28px;padding:0 8px;border:1px solid rgba(148,163,184,.24);border-radius:8px;background:rgba(8,12,24,.55);color:#e2e8f0;font-size:10.5px;outline:none;font-family:inherit;box-sizing:border-box}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-res-box{display:flex;flex-direction:column;gap:4px}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-list{display:flex;flex-wrap:wrap;gap:5px;align-items:center}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-chip{display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border:1px solid rgba(148,163,184,.24);border-radius:999px;background:rgba(255,255,255,.03);color:#cbd5e1;font-size:10px;cursor:pointer;font-family:inherit;line-height:1.25}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-chip:hover{border-color:rgba(129,140,248,.5);background:rgba(99,102,241,.12)}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-chip.on{border-color:rgba(var(--ark-accent-light-rgb),.65);background:rgba(var(--ark-accent-light-rgb),.16);color:#fff}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-chip .chk{color:#6ee7b7;font-weight:700}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-chip.pick{border-style:dashed}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-acts{display:inline-flex;gap:2px}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-acts button{border:0;background:transparent;color:#94a3b8;cursor:pointer;font-size:9.5px;padding:0 2px;font-family:inherit}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-acts button:hover{color:#fbbf24}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-base-acts button.del:hover{color:#f87171}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-style-item button[data-sub-style-rename]:hover{color:#fbbf24}"
+                    + '\n' + "#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-style-rename-input{width:78px;height:20px;padding:0 5px;border:1px solid rgba(148,163,184,.36);border-radius:6px;background:rgba(8,12,24,.6);color:#e2e8f0;font-size:10px;outline:none;font-family:inherit;box-sizing:border-box}"
                     + '\n' + "@media (max-width:720px){#m3u8-downloader-pro-container #m3u8-sub-overlay .m3u8-sub-cols{grid-template-columns:1fr}}";
                 (document.head || document.documentElement).appendChild(st);
             }
@@ -6781,16 +6825,39 @@
             this.subModal.id = 'm3u8-sub-overlay';
             this.subModal.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:none;align-items:center;justify-content:center;padding:16px;background:rgba(2,6,16,.68);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);';
             this.subModal.innerHTML = [
-                '<div class="m3u8-push-dialog" role="dialog" aria-modal="true" aria-label="添加订阅下载">',
+                '<div class="m3u8-push-dialog m3u8-sub-dialog" role="dialog" aria-modal="true" aria-label="添加订阅下载">',
                 '  <div class="m3u8-push-head">',
                 '    <div>',
                 '      <div class="m3u8-push-title">Ark 后端订阅 · 自动追更下载</div>',
-                '      <div class="m3u8-push-desc">订阅当前作者主页，后台检测到新作品后自动匹配文件夹并推送到 Ark-push 下载；添加后默认未启用，点击「启用」后才开始下载</div>',
+                '      <div class="m3u8-push-desc">订阅作者主页或关键词，后台检测到新作品后自动匹配文件夹并推送到 Ark-push 下载；添加后默认未启用，点击「启用」后才开始下载</div>',
                 '    </div>',
                 '    <button type="button" class="m3u8-icon-btn" id="m3u8-sub-close" aria-label="关闭">✕</button>',
                 '  </div>',
                 '  <div class="m3u8-push-body m3u8-sub-body">',
-                '    <div class="m3u8-push-titlebox" id="m3u8-sub-authorbox">正在识别当前作者主页…</div>',
+                '    <div class="m3u8-sub-source">',
+                '      <div class="m3u8-sub-tabs" id="m3u8-sub-tabs" role="tablist" aria-label="订阅来源">',
+                '        <button type="button" class="m3u8-sub-tab on" data-sub-source="author" role="tab" aria-selected="true">作者主页订阅</button>',
+                '        <button type="button" class="m3u8-sub-tab" data-sub-source="search" role="tab" aria-selected="false">关键词订阅</button>',
+                '      </div>',
+                '      <div id="m3u8-sub-author-source">',
+                '        <div class="m3u8-sub-field-label">作者主页链接</div>',
+                '        <div class="m3u8-sub-url-row">',
+                '          <input id="m3u8-sub-url" type="text" autocomplete="off" placeholder="粘贴作者主页链接">',
+                '          <button type="button" class="m3u8-push-btn ghost" id="m3u8-sub-url-load">读取作者</button>',
+                '        </div>',
+                '      </div>',
+                '      <div id="m3u8-sub-search-source" hidden>',
+                '        <div class="m3u8-sub-field-label">搜索关键词</div>',
+                '        <div class="m3u8-sub-url-row">',
+                '          <select id="m3u8-sub-keyword-crawler" aria-label="站点爬虫"></select>',
+                '          <input id="m3u8-sub-keyword" type="text" autocomplete="off" maxlength="80" placeholder="输入搜索关键词，例如演员名">',
+                '          <button type="button" class="m3u8-push-btn ghost" id="m3u8-sub-keyword-preview">搜索预览</button>',
+                '        </div>',
+                '        <div class="m3u8-push-hint" id="m3u8-sub-keyword-hint"></div>',
+                '      </div>',
+                '      <div class="m3u8-push-hint" id="m3u8-sub-preview-hint"></div>',
+                '      <div class="m3u8-push-titlebox" id="m3u8-sub-authorbox">正在识别当前作者主页…</div>',
+                '    </div>',
                 '    <div class="m3u8-sub-cols">',
                 '      <div class="m3u8-sub-col">',
                 '        <div class="m3u8-push-sec">',
@@ -6798,10 +6865,25 @@
                 '          <div class="m3u8-sub-modes" id="m3u8-sub-modes"></div>',
                 '          <div class="m3u8-sub-resume-opts" id="m3u8-sub-resume-opts">',
                 '            <label class="m3u8-sub-switch"><input type="checkbox" id="m3u8-sub-resume-skip" checked><span><b>跳过历史作品</b><small>不下载作者已有历史作品，只下载订阅后新发布的作品（默认续接方式）。</small></span></label>',
-                '            <label class="m3u8-sub-switch"><input type="checkbox" id="m3u8-sub-resume-check"><span><b>检查已下载并续下</b><small>检查已完成下载的作品；例如共 60 集、已下载到第 32 集，就从第 33 集开始下载剩余作品并持续追更。开启会自动关闭「跳过历史作品」。</small></span></label>',
+                '            <label class="m3u8-sub-switch"><input type="checkbox" id="m3u8-sub-resume-check"><span><b>检查已下载并续下</b><small>检查下载记录以及保存文件夹中已存在的视频文件；已下载的作品会自动跳过，例如共 60 集、已下载到第 32 集，就从第 33 集开始下载剩余作品并持续追更。开启会自动关闭「跳过历史作品」。</small></span></label>',
+                '            <label class="m3u8-sub-switch"><input type="checkbox" id="m3u8-sub-resume-fill"><span><b>补齐漏下作品</b><small>检查下载记录和保存文件夹中已有的视频文件，只把之前漏下载的作品补进下载队列（已有文件不会重复下载），补齐后继续追更新作品。开启会自动关闭其他续接选项。</small></span></label>',
                 '            <div class="m3u8-sub-resume-hint" id="m3u8-sub-resume-hint"></div>',
                 '          </div>',
                 '          <div class="m3u8-push-hint" id="m3u8-sub-mode-hint"></div>',
+                '        </div>',
+                '        <div class="m3u8-push-sec m3u8-sub-res-box">',
+                '          <div class="m3u8-push-sec-title">保存分辨率 <span>按文章页多档清晰度选择下载</span></div>',
+                '          <select id="m3u8-sub-resolution" class="m3u8-sub-select" aria-label="保存分辨率">',
+                '            <option value="">跟随全局设置</option>',
+                '            <option value="auto">自动（最高清晰度）</option>',
+                '            <option value="2160">4K</option>',
+                '            <option value="1080">1080p</option>',
+                '            <option value="720">720p</option>',
+                '            <option value="480">480p</option>',
+                '            <option value="360">360p</option>',
+                '            <option value="240">240p</option>',
+                '          </select>',
+                '          <div class="m3u8-push-hint" id="m3u8-sub-resolution-hint"></div>',
                 '        </div>',
                 '        <div class="m3u8-push-sec m3u8-sub-side-hints">',
                 '          <div class="m3u8-push-hint" id="m3u8-sub-scope-hint">匹配范围：正在读取自动文件夹匹配搜索范围…</div>',
@@ -6809,6 +6891,13 @@
                 '        </div>',
                 '      </div>',
                 '      <div class="m3u8-sub-col">',
+                '        <div class="m3u8-push-sec m3u8-sub-base-box" id="m3u8-sub-base-box">',
+                '          <div class="m3u8-push-sec-title">订阅文件夹 <span>保存根目录；列表第一个为默认订阅文件夹</span>',
+                '            <button type="button" class="m3u8-push-btn ghost" id="m3u8-sub-base-manage" style="margin-left:auto">管理</button>',
+                '          </div>',
+                '          <div class="m3u8-sub-base-list" id="m3u8-sub-base-list"></div>',
+                '          <div class="m3u8-push-hint" id="m3u8-sub-base-note"></div>',
+                '        </div>',
                 '        <div class="m3u8-push-sec">',
                 '          <div class="m3u8-push-sec-title">自动匹配文件夹 <span>按爬虫规则；有作者名时仅按作者名匹配（支持模糊匹配）</span>',
                 '            <button type="button" class="m3u8-push-btn ghost" id="m3u8-sub-match-refresh" style="margin-left:auto">🔄 刷新匹配</button>',
@@ -6823,7 +6912,7 @@
                 '            <div class="m3u8-sub-addrow">',
                 '              <span class="m3u8-sub-inline-label" title="一级分类文件夹：可手动输入并添加；勾选后新任务优先保存到该一级分类文件夹（优先于自动匹配；手动选择文件夹时仍以手动选择为准）">一级分类文件夹</span>',
                 '              <input id="m3u8-sub-style-input" type="text" autocomplete="off" maxlength="40" placeholder="输入一级分类文件夹名">',
-                '              <button type="button" class="m3u8-push-btn ghost" id="m3u8-sub-style-add">＋ 添加</button>',
+                '              <button type="button" class="m3u8-push-btn ghost" id="m3u8-sub-style-add">＋ 添加一级分类文件夹</button>',
                 '            </div>',
                 '            <div class="m3u8-sub-style-list" id="m3u8-sub-style-list"><span class="m3u8-push-hint">正在读取一级分类文件夹历史…</span></div>',
                 '          </div>',
@@ -6851,10 +6940,25 @@
                 '</div>'
             ].join('\n');
             this.container.appendChild(this.subModal);
+
             const q = sel => this.subModal.querySelector(sel);
             q('#m3u8-sub-close').addEventListener('click', () => this.closeSubModal());
             q('#m3u8-sub-cancel').addEventListener('click', () => this.closeSubModal());
             this.subModal.addEventListener('mousedown', (e) => { if (e.target === this.subModal) this.closeSubModal(); });
+            q('#m3u8-sub-tabs').addEventListener('click', (e) => {
+                const btn = e.target.closest('[data-sub-source]');
+                if (!btn || btn.disabled) return;
+                this.subSwitchSource(String(btn.dataset.subSource || 'author'));
+            });
+            q('#m3u8-sub-url-load').addEventListener('click', () => this.subRunPreview());
+            q('#m3u8-sub-url').addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); this.subRunPreview(); }
+            });
+            q('#m3u8-sub-keyword-preview').addEventListener('click', () => this.subRunPreview());
+            q('#m3u8-sub-keyword').addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); this.subRunPreview(); }
+            });
+            q('#m3u8-sub-keyword-crawler').addEventListener('change', () => this.subUpdateKeywordHint());
             q('#m3u8-sub-modes').addEventListener('click', (e) => {
                 const btn = e.target.closest('[data-sub-mode]');
                 const st = this.subState;
@@ -6866,16 +6970,56 @@
             q('#m3u8-sub-resume-skip').addEventListener('change', (e) => {
                 const st = this.subState;
                 if (!st) return;
-                if (e.target.checked) { st.resumeSkipHistory = true; st.resumeCheckDownloaded = false; }
+                if (e.target.checked) { st.resumeSkipHistory = true; st.resumeCheckDownloaded = false; st.resumeFillMissing = false; }
                 else { st.resumeSkipHistory = false; }
                 this.subRenderResumeOptions();
             });
             q('#m3u8-sub-resume-check').addEventListener('change', (e) => {
                 const st = this.subState;
                 if (!st) return;
-                if (e.target.checked) { st.resumeCheckDownloaded = true; st.resumeSkipHistory = false; }
+                if (e.target.checked) { st.resumeCheckDownloaded = true; st.resumeSkipHistory = false; st.resumeFillMissing = false; }
                 else { st.resumeCheckDownloaded = false; }
                 this.subRenderResumeOptions();
+            });
+            q('#m3u8-sub-resume-fill').addEventListener('change', (e) => {
+                const st = this.subState;
+                if (!st) return;
+                if (e.target.checked) { st.resumeFillMissing = true; st.resumeSkipHistory = false; st.resumeCheckDownloaded = false; }
+                else { st.resumeFillMissing = false; }
+                this.subRenderResumeOptions();
+            });
+            q('#m3u8-sub-resolution').addEventListener('change', (e) => {
+                const st = this.subState;
+                if (st) st.resolution = String((e.target && e.target.value) || '');
+                this.subUpdateResolutionHint();
+            });
+            q('#m3u8-sub-base-manage').addEventListener('click', () => {
+                const st = this.subState;
+                if (!st) return;
+                st.manageFolders = !st.manageFolders;
+                this.subRenderBaseList(st);
+            });
+            q('#m3u8-sub-base-list').addEventListener('click', (e) => {
+                const st = this.subState;
+                if (!st) return;
+                if (e.target.closest('[data-sub-base-pick]')) { this.subPickBaseFolder(); return; }
+                const defBtn = e.target.closest('[data-sub-base-default]');
+                if (defBtn) { this.subSetBaseDefault(Number(defBtn.dataset.subBaseDefault)); return; }
+                const rmBtn = e.target.closest('[data-sub-base-remove]');
+                if (rmBtn) { this.subRemoveBaseFolder(Number(rmBtn.dataset.subBaseRemove)); return; }
+                const chip = e.target.closest('[data-sub-base-idx]');
+                if (!chip) return;
+                const t = (st.folders || [])[Number(chip.dataset.subBaseIdx)];
+                if (!t) return;
+                st.baseTarget = this.subNormalizeTarget(t);
+                // 选了订阅文件夹就取消固定候选 / 手动文件夹（与后端订阅弹窗一致），保存位置回到「订阅文件夹 / 作者文件夹」。
+                st.folderMode = 'auto';
+                st.manualTarget = null;
+                st.preferred = null;
+                this.subRenderBaseList(st);
+                this.subRenderCandidates();
+                this.subRenderTargetBox();
+                this.subUpdateStyleControls();
             });
             q('#m3u8-sub-match-refresh').addEventListener('click', () => this.subAutoMatch());
             q('#m3u8-sub-prefixes').addEventListener('click', (e) => {
@@ -6923,11 +7067,47 @@
                 this.subRenderTargetBox();
             });
             q('#m3u8-sub-style-list').addEventListener('click', async (e) => {
+                const st = this.subState;
+                if (!st) return;
+                const rn = e.target.closest('[data-sub-style-rename]');
+                if (rn) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    st.styleRenaming = String(rn.dataset.subStyleRename || '');
+                    this.subRenderStyleList();
+                    const inp = this.subModal.querySelector('.m3u8-sub-style-rename-input');
+                    if (inp) { inp.focus(); try { inp.select(); } catch (_) {} }
+                    return;
+                }
+                const rsave = e.target.closest('[data-sub-style-rename-save]');
+                if (rsave) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const inp = this.subModal.querySelector('.m3u8-sub-style-rename-input');
+                    await this.subSaveStyleRename(String(st.styleRenaming || ''), inp ? String(inp.value || '').trim() : '');
+                    return;
+                }
+                const rcancel = e.target.closest('[data-sub-style-rename-cancel]');
+                if (rcancel) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    st.styleRenaming = '';
+                    this.subRenderStyleList();
+                    return;
+                }
                 const del = e.target.closest('[data-sub-style-del]');
                 if (!del) return;
                 e.preventDefault();
                 e.stopPropagation();
                 await this.subDeleteStyle(String(del.dataset.subStyleDel || ''));
+            });
+            q('#m3u8-sub-style-list').addEventListener('keydown', (e) => {
+                const tgt = e.target;
+                if (!tgt || !tgt.classList || !tgt.classList.contains('m3u8-sub-style-rename-input')) return;
+                const st = this.subState;
+                if (!st) return;
+                if (e.key === 'Enter') { e.preventDefault(); this.subSaveStyleRename(String(st.styleRenaming || ''), String(tgt.value || '').trim()); }
+                else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); st.styleRenaming = ''; this.subRenderStyleList(); }
             });
             q('#m3u8-sub-author-folder').addEventListener('change', (e) => {
                 const st = this.subState;
@@ -6957,7 +7137,10 @@
 
         closeSubModal() {
             if (!this.subModal) return;
-            if (this.subState) this.subState.matchSeq = (this.subState.matchSeq || 0) + 1;
+            if (this.subState) {
+                this.subState.matchSeq = (this.subState.matchSeq || 0) + 1;
+                this.subState.previewSeq = (this.subState.previewSeq || 0) + 1;
+            }
             this.subModal.style.display = 'none';
             this.subState = null;
             this.restoreAfterOverlay();
@@ -6981,7 +7164,11 @@
         async loadSubSettings() {
             try {
                 const d = await Backend.getSubscriptionSettings();
-                this.subSettings = { configured: !!d.configured, default_target: d.default_target || null };
+                // 保留后端返回的完整订阅设置（全局保存分辨率、一级分类历史、订阅文件夹列表等），供订阅弹窗实时读取。
+                this.subSettings = Object.assign({}, d && typeof d === 'object' ? d : {}, {
+                    configured: !!(d && d.configured),
+                    default_target: (d && d.default_target) || null
+                });
             } catch (_) {
                 this.subSettings = { configured: false, default_target: null };
             }
@@ -7087,15 +7274,19 @@
             if (box) box.hidden = !isResume;
             const skip = q('#m3u8-sub-resume-skip');
             const check = q('#m3u8-sub-resume-check');
+            const fill = q('#m3u8-sub-resume-fill');
             if (skip) skip.checked = st.resumeSkipHistory !== false;
             if (check) check.checked = !!st.resumeCheckDownloaded;
+            if (fill) fill.checked = !!st.resumeFillMissing;
             const hint = q('#m3u8-sub-resume-hint');
             if (hint) {
-                hint.textContent = !isResume ? '' : (st.resumeCheckDownloaded
-                    ? '当前：检查已下载记录，跳过已完成作品，从下一篇未下载作品继续并持续追更。'
-                    : (st.resumeSkipHistory !== false
-                        ? '当前：跳过历史作品，只下载订阅后新发布的作品。'
-                        : '当前：不跳过历史，补全全部历史作品（保留现有队列与记录）。'));
+                hint.textContent = !isResume ? '' : (st.resumeFillMissing
+                    ? '当前：补齐漏下作品，检查下载记录与保存文件夹中已有文件，只下载之前漏下的作品并持续追更。'
+                    : (st.resumeCheckDownloaded
+                        ? '当前：检查下载记录与保存文件夹中已有文件，跳过已完成作品，从下一篇未下载作品继续并持续追更。'
+                        : (st.resumeSkipHistory !== false
+                            ? '当前：跳过历史作品，只下载订阅后新发布的作品。'
+                            : '当前：不跳过历史，补全全部历史作品（保留现有队列与记录）。')));
             }
         }
 
@@ -7130,12 +7321,40 @@
                 const checked = st.styleName === name;
                 const inHistory = names.includes(name);
                 const safe = esc(name);
+                if (inHistory && st.styleRenaming === name) {
+                    return '<span class="m3u8-sub-style-item on" data-sub-style-item="' + safe + '">'
+                        + '<input type="text" class="m3u8-sub-style-rename-input" maxlength="40" value="' + safe + '" placeholder="输入新名称">'
+                        + '<button type="button" data-sub-style-rename-save="1" title="保存改名">✓</button>'
+                        + '<button type="button" data-sub-style-rename-cancel="1" title="取消改名">✕</button>'
+                        + '</span>';
+                }
                 return '<span class="m3u8-sub-style-item' + (checked ? ' on' : '') + '" data-sub-style-item="' + safe + '">'
                     + '<label title="勾选后使用该一级分类文件夹"><input type="checkbox" data-sub-style-check="' + safe + '"' + (checked ? ' checked' : '') + '><span>' + safe + '</span></label>'
+                    + (inHistory ? '<button type="button" data-sub-style-rename="' + safe + '" title="改名一级分类文件夹">改名</button>' : '')
                     + (inHistory ? '<button type="button" data-sub-style-del="' + safe + '" title="删除一级分类文件夹">✕</button>' : '<span class="m3u8-push-hint">当前</span>')
                     + '</span>';
             }).join('');
             this.subUpdateStyleControls();
+        }
+
+        async subSaveStyleRename(oldName, newName) {
+            const st = this.subState;
+            if (!st || !oldName) return;
+            const nn = String(newName || '').trim();
+            if (!nn) { this.showToast('请输入新的一级分类文件夹名', 2600); return; }
+            if (nn === oldName) { st.styleRenaming = ''; this.subRenderStyleList(); return; }
+            try {
+                const d = await Backend.renameSubscriptionStyle(oldName, nn);
+                if (this.subState !== st) return;
+                st.styleList = Array.isArray(d && d.items) ? d.items.slice() : (st.styleList || []).map(x => x === oldName ? nn : x);
+                if (st.styleName === oldName) st.styleName = String((d && d.new_name) || nn).trim();
+                st.styleRenaming = '';
+                this.subRenderStyleList();
+                this.subRenderTargetBox();
+                this.showToast('已改名一级分类文件夹：' + oldName + ' → ' + String((d && d.new_name) || nn), 2600);
+            } catch (err) {
+                this.showToast('改名一级分类文件夹失败：' + (err.message || err), 3200);
+            }
         }
 
         subUpdateStyleControls() {
@@ -7280,6 +7499,13 @@
             if (hintEl) hintEl.textContent = '点击候选可固定保存；不选则继续自动匹配（优先作者名）';
         }
 
+        subBaseLabel(st) {
+            const s = st || this.subState;
+            const t = s && s.baseTarget && s.baseTarget.account_id ? s.baseTarget : null;
+            if (t) return (t.account_name || ('账号 #' + t.account_id)) + ' / ' + (t.path || '根目录');
+            return this.subDefaultLabel();
+        }
+
         subRenderTargetBox() {
             const st = this.subState;
             if (!st || !this.subModal) return;
@@ -7293,7 +7519,7 @@
             }
             if (st.styleName) {
                 box.className = 'm3u8-push-targetbox on';
-                box.innerHTML = '一级分类文件夹<b>' + Utils.escapeHTML(st.styleName + (st.createAuthorFolder && this.subAuthorName(st) ? ' / ' + this.subAuthorName(st) : '')) + '</b><span class="m3u8-push-hint">已勾选一级分类文件夹，优先于自动匹配；取消勾选后恢复自动匹配保存位置。</span>';
+                box.innerHTML = '将保存到订阅文件夹下的分类文件夹<b>' + Utils.escapeHTML(this.subBaseLabel(st) + ' / ' + st.styleName + (st.createAuthorFolder ? ' / ' + (this.subAuthorName(st) || '作者名') : '')) + '</b><span class="m3u8-push-hint">已勾选一级分类文件夹，优先于自动匹配；取消勾选后恢复自动匹配保存位置。</span>';
                 return;
             }
             if (st.preferred) {
@@ -7311,7 +7537,16 @@
                 box.innerHTML = '自动匹配文件夹<b>' + Utils.escapeHTML(first.account_name + ' / ' + (first.path || '根目录')) + '</b>' + this.subAuthorNote(first) + '<span class="m3u8-push-hint">不固定候选：优先按作者名匹配（支持模糊匹配），作者名匹配不到时按爬虫规则回退，均未命中时使用默认订阅下载文件夹。</span>';
             } else {
                 box.className = 'm3u8-push-targetbox';
-                box.innerHTML = '匹配不到文件夹时使用默认订阅下载文件夹<b>' + Utils.escapeHTML(this.subDefaultLabel()) + '</b>';
+                const base = this.subBaseLabel(st);
+                const style = String(st.styleName || '').trim();
+                const author = this.subAuthorName(st);
+                if (style) {
+                    box.innerHTML = '将保存到订阅文件夹下的分类文件夹<b>' + Utils.escapeHTML(base + ' / ' + style + (st.createAuthorFolder ? ' / ' + (author || '作者名') : '')) + '</b>';
+                } else if (st.createAuthorFolder) {
+                    box.innerHTML = '将保存到订阅文件夹下的作者文件夹<b>' + Utils.escapeHTML(base + ' / ' + (author || '作者名')) + '</b>';
+                } else {
+                    box.innerHTML = '匹配不到文件夹时使用订阅文件夹<b>' + Utils.escapeHTML(base) + '</b>';
+                }
             }
         }
 
@@ -8164,7 +8399,7 @@
                         path: target.path || '',
                         create_folder: false
                     });
-                    this.subSettings = { configured: !!d.configured, default_target: d.default_target || null };
+                    this.subSettings = Object.assign({}, this.subSettings || {}, d && typeof d === 'object' ? d : {}, { configured: !!d.configured, default_target: d.default_target || null });
                     this.updateSubAddButton();
                     this.showToast('默认订阅下载文件夹已设置：' + this.subDefaultLabel(), 3200);
                     this.refreshSubscriptions();
@@ -8196,14 +8431,24 @@
                 this.openDefaultFolderDialog('add');
                 return;
             }
+            const settings = this.subSettings || {};
             const st = {
+                source: 'author',
                 authorUrl: author.url,
                 authorId: author.id,
+                keyword: '',
+                keywordCrawlerId: '',
+                crawlerList: [],
+                keywordCrawlersLoaded: false,
                 preview: null,
                 authorName: '',
                 mode: 'resume',
                 resumeSkipHistory: true,
                 resumeCheckDownloaded: false,
+                resumeFillMissing: false,
+                resolution: '',
+                globalResolution: String(settings.resolution || ''),
+                globalResolutionLabel: String(settings.resolution_label || ''),
                 crawler: null,
                 crawlerId: '',
                 modes: this.defaultSubModes(),
@@ -8216,9 +8461,14 @@
                 activePrefix: '',
                 candidates: [],
                 styleName: '',
-                styleList: [],
+                styleList: Array.isArray(settings.style_history) ? settings.style_history.slice() : [],
+                styleRenaming: '',
+                folders: Array.isArray(settings.folder_targets) ? settings.folder_targets.slice() : [],
+                baseTarget: null,
+                manageFolders: false,
                 createAuthorFolder: true,
                 matchSeq: 0,
+                previewSeq: 0,
                 accounts: [],
                 accountsLoaded: false,
                 manualAccount: 0,
@@ -8226,8 +8476,18 @@
                 manualTarget: null,
                 submitting: false
             };
+            if (settings.default_target && settings.default_target.account_id && !st.folders.some(t => t && t.is_default)) {
+                st.folders.unshift(Object.assign({}, settings.default_target, { is_default: true }));
+            }
+            const defFolder = st.folders.find(t => t && t.is_default) || st.folders[0] || null;
+            st.baseTarget = defFolder ? this.subNormalizeTarget(defFolder) : null;
             this.subState = st;
             const q = sel => this.subModal.querySelector(sel);
+            q('#m3u8-sub-url').value = author.url;
+            q('#m3u8-sub-keyword').value = '';
+            q('#m3u8-sub-keyword-crawler').innerHTML = '<option value="">读取站点爬虫…</option>';
+            q('#m3u8-sub-keyword-hint').textContent = '';
+            q('#m3u8-sub-preview-hint').textContent = '';
             q('#m3u8-sub-authorbox').innerHTML = '<b>作者主页：</b>' + Utils.escapeHTML(author.url) + '<br><span style="color:#8fa0bb">正在读取作者信息与作品列表…</span>';
             q('#m3u8-sub-prefixes').innerHTML = '';
             q('#m3u8-sub-cands').innerHTML = '';
@@ -8245,21 +8505,378 @@
             q('#m3u8-sub-author-hint').textContent = '';
             q('#m3u8-sub-style-input').value = '';
             q('#m3u8-sub-style-list').innerHTML = '<span class="m3u8-push-hint">正在读取一级分类文件夹历史…</span>';
+            q('#m3u8-sub-resolution').value = '';
+            q('#m3u8-sub-resume-skip').checked = true;
+            q('#m3u8-sub-resume-check').checked = false;
+            q('#m3u8-sub-resume-fill').checked = false;
             q('#m3u8-sub-submit').disabled = false;
             q('#m3u8-sub-submit').textContent = '添加订阅';
+            q('#m3u8-sub-tabs').querySelectorAll('[data-sub-source]').forEach(b => {
+                const on = b.dataset.subSource === 'author';
+                b.classList.toggle('on', on);
+                b.setAttribute('aria-selected', on ? 'true' : 'false');
+            });
+            q('#m3u8-sub-author-source').hidden = false;
+            q('#m3u8-sub-search-source').hidden = true;
+            this.subUpdateResolutionHint();
             this.renderSubModalModes();
+            this.subRenderBaseList(st);
+            this.subRenderStyleList();
             this.subRenderTargetBox();
             this.ensureOverlayHost();
             this.subModal.style.display = 'flex';
             this.loadSubStyles(st);
-            try {
-                const res = await Backend.previewSubscription(author.url);
+            this.subLoadKeywordCrawlers(st);
+            this.subRefreshFolders(st);
+            this.subRunPreview();
+            (async () => {
+                try {
+                    const s = await Backend.getSettings();
+                    if (this.subState !== st) return;
+                    const scope = s.match_scope || { mode: 'global', volume: null };
+                    const vol = scope.volume;
+                    const scopeTxt = scope.mode === 'volume' && vol
+                        ? ('卷搜索 · ' + (vol.account_name || ('账号 ' + vol.account_id)) + ' / ' + (vol.path || '根目录'))
+                        : '全局搜索（跨全部存储账号与本地硬盘）';
+                    q('#m3u8-sub-scope-hint').textContent = '匹配范围：' + scopeTxt;
+                } catch (_) {
+                    if (this.subState === st) q('#m3u8-sub-scope-hint').textContent = '匹配范围：沿用后端 M3U8 推送设置中的自动文件夹匹配搜索范围';
+                }
+            })();
+        }
+
+        subSwitchSource(source) {
+            const st = this.subState;
+            if (!st || !this.subModal) return;
+            const src = source === 'search' ? 'search' : 'author';
+            st.source = src;
+            const q = sel => this.subModal.querySelector(sel);
+            q('#m3u8-sub-tabs').querySelectorAll('[data-sub-source]').forEach(b => {
+                const on = b.dataset.subSource === src;
+                b.classList.toggle('on', on);
+                b.setAttribute('aria-selected', on ? 'true' : 'false');
+            });
+            q('#m3u8-sub-author-source').hidden = src !== 'author';
+            q('#m3u8-sub-search-source').hidden = src !== 'search';
+            st.preview = null;
+            st.authorName = '';
+            st.crawler = null;
+            st.crawlerId = '';
+            st.matchGroups = [];
+            st.titleGroups = [];
+            st.prefixes = [];
+            st.prefixKinds = {};
+            st.activePrefix = '';
+            st.candidates = [];
+            st.preferred = null;
+            st.folderMode = 'auto';
+            st.manualTarget = null;
+            st.modes = this.defaultSubModes();
+            st.mode = 'resume';
+            st.previewSeq++;
+            st.matchSeq++;
+            q('#m3u8-sub-preview-hint').textContent = '';
+            q('#m3u8-sub-authorbox').innerHTML = src === 'search'
+                ? '<span style="color:#8fa0bb">选择站点爬虫并输入关键词后点击「搜索预览」。</span>'
+                : '<span style="color:#8fa0bb">点击「读取作者」读取作者信息与作品列表。</span>';
+            q('#m3u8-sub-prefixes').innerHTML = '';
+            q('#m3u8-sub-cands').innerHTML = '';
+            q('#m3u8-sub-match').className = 'm3u8-push-match';
+            q('#m3u8-sub-match').textContent = src === 'search' ? '搜索预览后自动匹配后端文件夹…' : '读取作者后自动匹配后端文件夹…';
+            q('#m3u8-sub-match-hint').textContent = '';
+            q('#m3u8-sub-targetbox').className = 'm3u8-push-targetbox';
+            q('#m3u8-sub-targetbox').textContent = src === 'search' ? '搜索预览后显示保存位置。' : '读取作者后显示保存位置。';
+            q('#m3u8-sub-rule-desc').textContent = '正在读取爬虫自动匹配规则…';
+            q('#m3u8-sub-submit').disabled = false;
+            q('#m3u8-sub-submit').textContent = '添加订阅';
+            if (src === 'search') this.subLoadKeywordCrawlers(st);
+            this.renderSubModalModes();
+            this.subRenderTargetBox();
+            this.subUpdateStyleControls();
+            const inp = q(src === 'search' ? '#m3u8-sub-keyword' : '#m3u8-sub-url');
+            if (inp) inp.focus();
+        }
+
+        async subLoadKeywordCrawlers(st) {
+            if (!st || !this.subModal) return;
+            if (!st.keywordCrawlersLoaded) {
+                let list = [];
+                try {
+                    const d = await Backend.listCrawlers();
+                    const items = d && Array.isArray(d.items) ? d.items : [];
+                    list = items.filter(c => c && (c.search_enabled === true || c.search_enabled === 1 || c.search_enabled === 'true') && c.enabled !== false)
+                        .map(c => ({ id: String(c.id || ''), name: String(c.name || c.id || ''), search_site: String(c.search_site || '') }));
+                } catch (_) { list = []; }
                 if (this.subState !== st) return;
-                const pv = res.preview || {};
+                st.crawlerList = list;
+                st.keywordCrawlersLoaded = true;
+            }
+            const sel = this.subModal.querySelector('#m3u8-sub-keyword-crawler');
+            if (!sel) return;
+            const old = sel.value || '';
+            if (!st.crawlerList.length) {
+                sel.innerHTML = '<option value="">没有支持关键词搜索的爬虫</option>';
+                st.keywordCrawlerId = '';
+            } else {
+                sel.innerHTML = st.crawlerList.map(c => '<option value="' + Utils.escapeHTML(c.id) + '">' + Utils.escapeHTML(c.name || c.id) + '</option>').join('');
+                sel.value = (old && st.crawlerList.some(c => c.id === old)) ? old : st.crawlerList[0].id;
+                st.keywordCrawlerId = sel.value;
+            }
+            this.subUpdateKeywordHint();
+        }
+
+        subUpdateKeywordHint() {
+            const st = this.subState;
+            if (!st || !this.subModal) return;
+            const hint = this.subModal.querySelector('#m3u8-sub-keyword-hint');
+            const sel = this.subModal.querySelector('#m3u8-sub-keyword-crawler');
+            if (!hint) return;
+            const list = Array.isArray(st.crawlerList) ? st.crawlerList : [];
+            if (!list.length) {
+                hint.textContent = '没有支持关键词搜索的爬虫：请先在后端「增强功能 → 爬虫」添加或启用带 search 配置的爬虫。';
+                return;
+            }
+            const id = sel ? String(sel.value || '') : '';
+            if (id) st.keywordCrawlerId = id;
+            const it = list.find(c => c.id === id);
+            hint.textContent = it
+                ? ('使用「' + (it.name || it.id) + '」的 search 配置搜索' + (it.search_site ? '（' + it.search_site + '）' : '') + '；关键词会作为作者名用于作者文件夹与自动匹配。')
+                : '请选择站点爬虫并输入关键词，点击「搜索预览」查看结果。';
+        }
+
+        subResolutionOptionLabel(code) {
+            const s = String(code == null ? '' : code).trim().toLowerCase();
+            if (!s || s === 'auto' || s === '自动') return '自动（最高）';
+            if (s === '4k' || s === '2160' || s === '2160p') return '4K';
+            const digits = s.replace(/[^0-9]/g, '');
+            if (digits === '2160') return '4K';
+            if (digits) return digits + 'p';
+            return '自动（最高）';
+        }
+
+        subUpdateResolutionHint() {
+            const st = this.subState;
+            if (!st || !this.subModal) return;
+            const sel = this.subModal.querySelector('#m3u8-sub-resolution');
+            const hint = this.subModal.querySelector('#m3u8-sub-resolution-hint');
+            if (!hint) return;
+            const own = String(sel ? sel.value : (st.resolution || '')).trim();
+            if (!own) {
+                const globalLabel = String(st.globalResolutionLabel || '').trim() || this.subResolutionOptionLabel(st.globalResolution || '');
+                hint.textContent = '当前跟随全局设置：' + globalLabel;
+            } else if (own === 'auto') {
+                hint.textContent = '已指定：' + this.subResolutionOptionLabel('auto');
+            } else {
+                hint.textContent = '已指定：' + this.subResolutionOptionLabel(own) + '（无对应档位时取不高于它的最高档）';
+            }
+        }
+
+        async subRefreshFolders(st) {
+            if (!st) return;
+            try {
+                const d = await Backend.getSubscriptionFolders();
+                if (this.subState !== st) return;
+                if (d && Array.isArray(d.items)) {
+                    st.folders = d.items.slice();
+                    if (d.default_target && d.default_target.account_id && !st.folders.some(t => t && t.is_default)) {
+                        st.folders.unshift(Object.assign({}, d.default_target, { is_default: true }));
+                    }
+                    if (!st.baseTarget) {
+                        const def = st.folders.find(t => t && t.is_default) || st.folders[0];
+                        if (def) st.baseTarget = this.subNormalizeTarget(def);
+                    }
+                }
+            } catch (_) {}
+            if (this.subState !== st) return;
+            this.subRenderBaseList(st);
+            this.subRenderTargetBox();
+        }
+
+        subRenderBaseList(st) {
+            const s = st || this.subState;
+            if (!s || !this.subModal) return;
+            const box = this.subModal.querySelector('#m3u8-sub-base-list');
+            const note = this.subModal.querySelector('#m3u8-sub-base-note');
+            const manageBtn = this.subModal.querySelector('#m3u8-sub-base-manage');
+            if (manageBtn) manageBtn.textContent = s.manageFolders ? '完成' : '管理';
+            if (!box) return;
+            const folders = Array.isArray(s.folders) ? s.folders : [];
+            const esc = Utils.escapeHTML;
+            const fixedTarget = (s.folderMode === 'manual' && s.manualTarget && s.manualTarget.account_id) || (s.preferred && s.preferred.account_id);
+            const chips = folders.map((t, idx) => {
+                const nt = this.subNormalizeTarget(t);
+                if (!nt) return '';
+                const isDef = !!t.is_default;
+                const on = !fixedTarget && this.subSameTarget(s.baseTarget, nt);
+                const label = (nt.account_name || ('账号 #' + nt.account_id)) + ' / ' + (nt.path || '根目录');
+                let html = '<span class="m3u8-sub-base-chip' + (on ? ' on' : '') + '" data-sub-base-idx="' + idx + '" title="' + esc((isDef ? '默认订阅文件夹 · ' : '') + label) + '">'
+                    + (on ? '<span class="chk">✓</span>' : '')
+                    + '<span class="nm">' + esc(label) + '</span>'
+                    + (isDef ? '<span class="m3u8-push-hint">默认</span>' : '')
+                    + '</span>';
+                if (s.manageFolders) {
+                    html += '<span class="m3u8-sub-base-acts">'
+                        + (!isDef ? '<button type="button" data-sub-base-default="' + idx + '" title="设为默认订阅文件夹">设为默认</button>' : '')
+                        + (!isDef ? '<button type="button" class="del" data-sub-base-remove="' + idx + '" title="删除该订阅文件夹（不会删除文件）">删除</button>' : '')
+                        + '</span>';
+                }
+                return html;
+            }).join('');
+            const pick = '<button type="button" class="m3u8-sub-base-chip pick" data-sub-base-pick="1" title="在存储账号中选择其它文件夹作为该订阅的保存根目录">＋ 选择其它文件夹…</button>';
+            box.innerHTML = (folders.length ? chips : '<span class="m3u8-push-hint">尚未添加订阅文件夹，可直接选择其它文件夹作为该订阅的保存根目录。</span>') + pick;
+            if (note) {
+                note.textContent = fixedTarget
+                    ? '已选择下方固定候选文件夹 / 手动文件夹：订阅文件夹仅作为未固定时的回退保存位置。'
+                    : '列表第一个为默认订阅文件夹；未选择固定候选文件夹时使用默认订阅文件夹。';
+            }
+        }
+
+        subPickBaseFolder() {
+            const st = this.subState;
+            if (!st) return;
+            const cur = st.baseTarget || {};
+            this.openFolderPicker({
+                mode: 'sub_base',
+                title: '选择订阅文件夹',
+                desc: '选择存储账号并进入文件夹，作为该订阅的保存根目录；可新建文件夹',
+                okText: '设为订阅文件夹',
+                accountId: cur.account_id || 0,
+                path: cur.path || '',
+                onPick: async (target) => {
+                    const s = this.subState;
+                    if (!s) return;
+                    const t = {
+                        account_id: Number(target.account_id),
+                        account_name: target.account_name || '',
+                        parent_id: target.parent_id || '',
+                        path: target.path || ''
+                    };
+                    s.baseTarget = this.subNormalizeTarget(t);
+                    let saved = false;
+                    try {
+                        const d = await Backend.addSubscriptionFolder(Object.assign({}, t, { create_folder: false }));
+                        if (this.subState === s && d && Array.isArray(d.items)) {
+                            s.folders = d.items.slice();
+                            saved = true;
+                            if (d.default_target && d.default_target.account_id && !s.folders.some(x => x && x.is_default)) {
+                                s.folders.unshift(Object.assign({}, d.default_target, { is_default: true }));
+                            }
+                        }
+                    } catch (_) {}
+                    if (this.subState !== s) return;
+                    if (!saved && !(s.folders || []).some(x => this.subSameTarget(this.subNormalizeTarget(x), s.baseTarget))) {
+                        s.folders = [Object.assign({}, s.baseTarget)].concat(s.folders || []);
+                    }
+                    this.subRenderBaseList(s);
+                    this.subRenderTargetBox();
+                    this.showToast('已选择订阅文件夹：' + (s.baseTarget.account_name || ('账号 #' + s.baseTarget.account_id)) + ' / ' + (s.baseTarget.path || '根目录'), 2600);
+                }
+            });
+        }
+
+        async subSetBaseDefault(idx) {
+            const st = this.subState;
+            if (!st) return;
+            const t = (st.folders || [])[idx];
+            const nt = this.subNormalizeTarget(t);
+            if (!nt) return;
+            try {
+                const d = await Backend.setSubscriptionFolderDefault(nt);
+                if (this.subState !== st) return;
+                if (d && Array.isArray(d.items)) st.folders = d.items.slice();
+                else st.folders = st.folders.map((x, i) => Object.assign({}, x, { is_default: i === idx }));
+                if (d && d.default_target && d.default_target.account_id) {
+                    this.subSettings = Object.assign({}, this.subSettings || {}, { default_target: d.default_target, configured: d.configured !== false });
+                }
+                this.subRenderBaseList(st);
+                this.subRenderTargetBox();
+                this.showToast('已设为默认订阅文件夹', 2200);
+            } catch (err) {
+                this.showToast('设置默认订阅文件夹失败：' + (err.message || err), 3200);
+            }
+        }
+
+        async subRemoveBaseFolder(idx) {
+            const st = this.subState;
+            if (!st) return;
+            const t = (st.folders || [])[idx];
+            const nt = this.subNormalizeTarget(t);
+            if (!nt) return;
+            if (t && t.is_default) { this.showToast('这是当前默认订阅文件夹，请先把其它订阅文件夹设为默认后再删除', 3000); return; }
+            try {
+                const d = await Backend.removeSubscriptionFolder(nt);
+                if (this.subState !== st) return;
+                if (d && Array.isArray(d.items)) st.folders = d.items.slice();
+                else st.folders = st.folders.filter((x, i) => i !== idx);
+                if (this.subSameTarget(st.baseTarget, nt)) {
+                    const def = st.folders.find(x => x && x.is_default) || st.folders[0] || null;
+                    st.baseTarget = def ? this.subNormalizeTarget(def) : null;
+                }
+                this.subRenderBaseList(st);
+                this.subRenderTargetBox();
+                this.showToast('已删除订阅文件夹', 2200);
+            } catch (err) {
+                this.showToast('删除订阅文件夹失败：' + (err.message || err), 3200);
+            }
+        }
+
+        async subRunPreview() {
+            const st = this.subState;
+            if (!st || !this.subModal) return;
+            const q = sel => this.subModal.querySelector(sel);
+            const isSearch = st.source === 'search';
+            let payload = null;
+            if (isSearch) {
+                const keyword = String((q('#m3u8-sub-keyword') || {}).value || '').trim();
+                const crawlerId = String((q('#m3u8-sub-keyword-crawler') || {}).value || '').trim();
+                if (!keyword) { this.showToast('请填写搜索关键词', 2600); const i = q('#m3u8-sub-keyword'); if (i) i.focus(); return; }
+                if (!crawlerId) { this.showToast('请选择支持关键词搜索的站点爬虫', 2600); return; }
+                st.keyword = keyword;
+                st.keywordCrawlerId = crawlerId;
+                payload = { source: 'search', keyword, crawler_id: crawlerId };
+            } else {
+                const url = String((q('#m3u8-sub-url') || {}).value || '').trim() || String(st.authorUrl || '').trim();
+                if (!url) { this.showToast('请填写作者主页链接', 2600); const i = q('#m3u8-sub-url'); if (i) i.focus(); return; }
+                if (!/^https?:\/\//i.test(url)) { this.showToast('链接需以 http:// 或 https:// 开头', 2600); const i = q('#m3u8-sub-url'); if (i) i.focus(); return; }
+                st.authorUrl = url;
+                payload = { url };
+            }
+            const seq = ++st.previewSeq;
+            const btn = q(isSearch ? '#m3u8-sub-keyword-preview' : '#m3u8-sub-url-load');
+            const oldText = btn ? btn.textContent : '';
+            if (btn) { btn.disabled = true; btn.textContent = isSearch ? '搜索中…' : '读取中…'; }
+            const hintEl = q('#m3u8-sub-preview-hint');
+            if (hintEl) hintEl.textContent = isSearch ? '正在搜索关键词并匹配文件夹…' : '正在读取作者主页并匹配文件夹（读取全部历史作品可能需要几秒到几十秒）…';
+            q('#m3u8-sub-authorbox').innerHTML = isSearch
+                ? '<span style="color:#8fa0bb">正在搜索关键词…</span>'
+                : '<b>作者主页：</b>' + Utils.escapeHTML(st.authorUrl) + '<br><span style="color:#8fa0bb">正在读取作者信息与作品列表…</span>';
+            q('#m3u8-sub-prefixes').innerHTML = '';
+            q('#m3u8-sub-cands').innerHTML = '';
+            q('#m3u8-sub-match').className = 'm3u8-push-match';
+            q('#m3u8-sub-match').textContent = '正在匹配后端文件夹…';
+            q('#m3u8-sub-match-hint').textContent = '';
+            q('#m3u8-sub-targetbox').className = 'm3u8-push-targetbox';
+            q('#m3u8-sub-targetbox').textContent = '正在读取保存位置…';
+            q('#m3u8-sub-submit').disabled = false;
+            q('#m3u8-sub-submit').textContent = '添加订阅';
+            st.preview = null;
+            st.candidates = [];
+            st.preferred = null;
+            st.folderMode = 'auto';
+            st.manualTarget = null;
+            st.titleGroups = [];
+            st.matchGroups = [];
+            try {
+                const res = isSearch
+                    ? await Backend.previewSubscriptionSearch(st.keyword, st.keywordCrawlerId)
+                    : await Backend.previewSubscription(st.authorUrl);
+                if (this.subState !== st || seq !== st.previewSeq) return;
+                const pv = (res && res.preview) || {};
                 st.preview = pv;
-                st.authorName = String(pv.author_name || '').trim();
                 st.crawler = pv.crawler || null;
-                st.crawlerId = (st.crawler && st.crawler.id) || '';
+                st.crawlerId = (st.crawler && st.crawler.id) || (isSearch ? st.keywordCrawlerId : '') || '';
+                const rawName = String(pv.author_name || '').trim();
+                st.authorName = rawName || (isSearch ? String(pv.keyword || st.keyword || '').trim() : '');
                 st.matchGroups = Array.isArray(pv.match_groups)
                     ? pv.match_groups.map(g => (Array.isArray(g) ? g : [g]).map(x => String(x || '').trim()).filter(Boolean)).filter(g => g.length)
                     : [];
@@ -8270,16 +8887,31 @@
                 if (!st.modes.some(m => m.value === st.mode)) st.mode = st.modes[0].value;
                 const latest = Array.isArray(pv.latest) && pv.latest.length ? pv.latest[0].title : '';
                 const existing = pv.existing;
-                q('#m3u8-sub-authorbox').innerHTML =
-                    '<b>作者：</b><span class="m3u8-push-author-pill" title="作者：' + Utils.escapeHTML(authorName || ('作者 #' + author.id)) + '"><i class="m3u8-push-tag-ico">👤</i>作者 ' + Utils.escapeHTML(authorName || ('作者 #' + author.id)) + '</span>' +
-                    ' · 共 ' + (Number(pv.posts_count) || 0) + ' 篇作品' +
-                    (latest ? '<br><span style="color:#8fa0bb">最新：</span>' + Utils.escapeHTML(latest) : '') +
-                    (existing ? '<br><span style="color:#fbbf24">该作者已有订阅（' + (existing.mode === 'full' ? '完整订阅' : '续接订阅') + '），可先在面板或后端删除后再重新添加</span>' : '');
+                const esc = Utils.escapeHTML;
+                if (isSearch) {
+                    const kwLabel = String(pv.keyword || st.keyword || '').trim();
+                    q('#m3u8-sub-authorbox').innerHTML =
+                        '<b>关键词：</b><span class="m3u8-push-author-pill" title="关键词订阅：关键词会作为作者名用于作者文件夹与自动匹配"><i class="m3u8-push-tag-ico">🔍</i>关键词 ' + esc(kwLabel) + '</span>'
+                        + ' · 共 ' + (Number(pv.posts_count) || 0) + ' 个搜索结果'
+                        + (rawName && rawName !== kwLabel ? ' · 作者 ' + esc(rawName) : '')
+                        + (latest ? '<br><span style="color:#8fa0bb">最新：</span>' + esc(latest) : '')
+                        + (existing ? '<br><span style="color:#fbbf24">该关键词已有订阅（' + (existing.mode === 'full' ? '完整订阅' : '续接订阅') + '），可先在面板或后端删除后再重新添加</span>' : '');
+                } else {
+                    q('#m3u8-sub-authorbox').innerHTML =
+                        '<b>作者：</b><span class="m3u8-push-author-pill" title="作者：' + esc(authorName || ('作者 #' + st.authorId)) + '"><i class="m3u8-push-tag-ico">👤</i>作者 ' + esc(authorName || ('作者 #' + st.authorId)) + '</span>'
+                        + ' · 共 ' + (Number(pv.posts_count) || 0) + ' 篇作品'
+                        + (latest ? '<br><span style="color:#8fa0bb">最新：</span>' + esc(latest) : '')
+                        + (existing ? '<br><span style="color:#fbbf24">该作者已有订阅（' + (existing.mode === 'full' ? '完整订阅' : '续接订阅') + '），可先在面板或后端删除后再重新添加</span>' : '');
+                }
                 if (existing) {
                     q('#m3u8-sub-submit').disabled = true;
-                    q('#m3u8-sub-submit').textContent = '该作者已订阅';
+                    q('#m3u8-sub-submit').textContent = isSearch ? '该关键词已订阅' : '该作者已订阅';
                 }
-                if (this.subState !== st) return;
+                if (hintEl) {
+                    hintEl.textContent = existing
+                        ? (isSearch ? '该关键词已有订阅；如需修改请关闭弹窗后在订阅列表删除后重新添加。' : '该作者已有订阅；如需修改请关闭弹窗后在订阅列表删除后重新添加。')
+                        : ((isSearch ? '搜索成功：已按爬虫「' : '读取成功：已识别爬虫「') + ((st.crawler && (st.crawler.name || st.crawler.id)) || '未知') + '」，共 ' + (Number(pv.posts_count) || 0) + (isSearch ? ' 个搜索结果。' : ' 篇作品。'));
+                }
                 st.prefixes = this.subPrefixesForPreview(pv);
                 st.prefixKinds = this.subPrefixKindsFor(pv, st.prefixes);
                 st.activePrefix = st.prefixes.find(x => st.prefixKinds[x] === 'author') || st.prefixes[0] || '';
@@ -8289,25 +8921,24 @@
                 this.subUpdateStyleControls();
                 await this.subAutoMatch();
             } catch (err) {
-                if (this.subState !== st) return;
-                q('#m3u8-sub-authorbox').innerHTML = '<b>作者主页：</b>' + Utils.escapeHTML(author.url) +
-                    '<br><span style="color:#fbbf24">读取作者主页失败：' + Utils.escapeHTML(err.message || String(err)) + '</span>';
+                if (this.subState !== st || seq !== st.previewSeq) return;
+                const msg = err && err.message ? err.message : String(err);
+                if (isSearch) {
+                    q('#m3u8-sub-authorbox').innerHTML = '<span style="color:#fbbf24">搜索关键词失败：' + Utils.escapeHTML(msg) + '</span>';
+                } else {
+                    q('#m3u8-sub-authorbox').innerHTML = '<b>作者主页：</b>' + Utils.escapeHTML(st.authorUrl)
+                        + '<br><span style="color:#fbbf24">读取作者主页失败：' + Utils.escapeHTML(msg) + '</span>';
+                }
+                if (hintEl) hintEl.textContent = (isSearch ? '搜索失败：' : '读取失败：') + msg;
+                q('#m3u8-sub-match').className = 'm3u8-push-match warn';
+                q('#m3u8-sub-match').textContent = (isSearch ? '搜索预览失败' : '读取作者失败') + '：' + msg;
+                this.subRenderTargetBox();
+            } finally {
+                if (this.subState === st && btn) {
+                    btn.disabled = false;
+                    btn.textContent = oldText || (isSearch ? '搜索预览' : '读取作者');
+                }
             }
-            try {
-                const s = await Backend.getSettings();
-                if (this.subState !== st) return;
-                const scope = s.match_scope || { mode: 'global', volume: null };
-                const vol = scope.volume;
-                const scopeTxt = scope.mode === 'volume' && vol
-                    ? ('卷搜索 · ' + (vol.account_name || ('账号 ' + vol.account_id)) + ' / ' + (vol.path || '根目录'))
-                    : '全局搜索（跨全部存储账号与本地硬盘）';
-                q('#m3u8-sub-scope-hint').textContent = '匹配范围：' + scopeTxt;
-            } catch (_) {
-                if (this.subState === st) q('#m3u8-sub-scope-hint').textContent = '匹配范围：沿用后端 M3U8 推送设置中的自动文件夹匹配搜索范围';
-            }
-            this.renderSubModalModes();
-            this.subRenderTargetBox();
-            this.subUpdateStyleControls();
         }
 
         defaultSubModes() {
@@ -8379,19 +9010,49 @@
             const q = sel => this.subModal.querySelector(sel);
             const btn = q('#m3u8-sub-submit');
             if (btn.disabled) return;
+            const isSearch = st.source === 'search';
+            let url = '';
+            let keyword = '';
+            let crawlerId = '';
+            if (isSearch) {
+                keyword = String((q('#m3u8-sub-keyword') || {}).value || '').trim() || String(st.keyword || '').trim();
+                crawlerId = String((q('#m3u8-sub-keyword-crawler') || {}).value || '').trim() || String(st.keywordCrawlerId || '').trim();
+                if (!keyword) { this.showToast('请填写搜索关键词', 2600); const i = q('#m3u8-sub-keyword'); if (i) i.focus(); return; }
+                if (!crawlerId) { this.showToast('请选择支持关键词搜索的站点爬虫', 2600); return; }
+            } else {
+                url = String((q('#m3u8-sub-url') || {}).value || '').trim() || String(st.authorUrl || '').trim();
+                if (!url) { this.showToast('请填写作者主页链接', 2600); const i = q('#m3u8-sub-url'); if (i) i.focus(); return; }
+                if (!/^https?:\/\//i.test(url)) { this.showToast('链接需以 http:// 或 https:// 开头', 2600); const i = q('#m3u8-sub-url'); if (i) i.focus(); return; }
+                crawlerId = st.crawlerId || '';
+            }
             const manualMode = st.folderMode === 'manual';
+            const resolution = String((q('#m3u8-sub-resolution') || {}).value || st.resolution || '').trim();
             const payload = {
-                url: st.authorUrl,
-                crawler_id: st.crawlerId || '',
                 mode: st.mode,
-                resume_skip_history: st.mode === 'resume' ? st.resumeSkipHistory !== false : true,
+                resume_skip_history: st.mode === 'resume' ? ((st.resumeFillMissing || st.resumeCheckDownloaded) ? false : st.resumeSkipHistory !== false) : true,
                 resume_check_downloaded: st.mode === 'resume' ? !!st.resumeCheckDownloaded : false,
+                resume_fill_missing: st.mode === 'resume' ? !!st.resumeFillMissing : false,
+                resolution: resolution,
                 folder_mode: manualMode ? 'manual' : 'auto',
                 auto_create_folder: false,
                 folder_name: '',
+                base_target: st.baseTarget && st.baseTarget.account_id ? {
+                    account_id: Number(st.baseTarget.account_id),
+                    account_name: st.baseTarget.account_name || '',
+                    parent_id: st.baseTarget.parent_id || '',
+                    path: st.baseTarget.path || ''
+                } : null,
                 style_name: String(st.styleName || '').trim(),
                 create_author_folder: !!st.createAuthorFolder
             };
+            if (isSearch) {
+                payload.source = 'search';
+                payload.keyword = keyword;
+                payload.crawler_id = crawlerId;
+            } else {
+                payload.url = url;
+                payload.crawler_id = crawlerId;
+            }
             if (manualMode) {
                 const mt = st.manualTarget;
                 if (!mt || !mt.account_id) { this.showToast('请先点击「手动选择文件夹」选择保存目录', 2800); return; }
@@ -8418,7 +9079,9 @@
             try {
                 const res = await Backend.createSubscription(payload);
                 const it = res.item || {};
-                this.showToast('已添加订阅：' + (it.author_name || '作者') + '（默认未启用，请点击「启用」开始自动下载）', 3800);
+                this.showToast((isSearch
+                    ? '已添加关键词订阅：' + (it.keyword || it.author_name || keyword || '关键词')
+                    : '已添加订阅：' + (it.author_name || url || '作者')) + '（默认未启用，请点击「启用」开始自动下载）', 3800);
                 this.closeSubModal();
                 this.refreshSubscriptions();
             } catch (err) {
@@ -9172,9 +9835,10 @@
             const author = String(meta.authorName || Utils.extractAuthorName() || '').trim();
             const authorKeywords = Utils.authorMatchKeywords(author);
             const useAuthor = !!(author && authorKeywords.length);
-            // 作者名存在时只按作者名匹配（含模糊匹配），不再用标题前缀兜底自动选择。
-            const titlePrefixes = useAuthor ? [] : Utils.buildTitlePrefixes(title);
-            const prefixes = [...authorKeywords, ...titlePrefixes.filter(x => !authorKeywords.includes(x))];
+            // 作者名存在时默认按作者名匹配（含模糊匹配）；但标题拆解出的关键词候选仍排在作者关键词后面展示，
+            // 点击标题候选即可按该标题前缀检索匹配文件夹。
+            const titlePrefixes = Utils.buildTitlePrefixes(title).filter(x => !authorKeywords.includes(x));
+            const prefixes = [...authorKeywords, ...titlePrefixes];
             const resolution = Utils.normalizeResolutionLabel(meta.resolution || this.getKnownResolution(url) || Utils.guessResolutionFromText((title || '') + ' ' + (url || '')) || '');
             this.pushState = {
                 url,
@@ -9198,8 +9862,11 @@
                 '<b>网页标题：</b>' + Utils.escapeHTML(title) +
                 (author ? '<div class="m3u8-push-author-row"><span class="m3u8-push-author-pill" title="作者：' + Utils.escapeHTML(author) + '"><i class="m3u8-push-tag-ico">👤</i>作者 ' + Utils.escapeHTML(author) + '</span></div>' : '') +
                 (resolution ? '<br><span style="color:#8fa0bb">分辨率：</span>' + Utils.escapeHTML(resolution) : '') +
-                (prefixes.length ? '<br><span style="color:#8fa0bb">' + (useAuthor ? '作者匹配关键词：' : '匹配关键词：') + '</span>' + Utils.escapeHTML(prefixes.join(' / ')) : '') +
-                (useAuthor ? '<br><span style="color:#8fa0bb">匹配规则：</span>仅按作者名匹配作者文件夹（支持精确 / 模糊匹配），不按标题前缀自动选择' : '');
+                (authorKeywords.length ? '<br><span style="color:#8fa0bb">作者匹配关键词：</span>' + Utils.escapeHTML(authorKeywords.join(' / ')) : '') +
+                (titlePrefixes.length ? '<br><span style="color:#8fa0bb">标题关键词候选：</span>' + Utils.escapeHTML(titlePrefixes.join(' / ')) : '') +
+                (useAuthor
+                    ? '<br><span style="color:#8fa0bb">匹配规则：</span>默认仅按作者名匹配作者文件夹（支持精确 / 模糊匹配）；点击后面的标题关键词候选可按标题前缀匹配'
+                    : (prefixes.length ? '<br><span style="color:#8fa0bb">匹配规则：</span>无作者名时按作品标题前缀匹配文件夹' : ''));
             q('#m3u8-push-cands').innerHTML = '';
             q('#m3u8-push-manual-cands').innerHTML = '';
             q('#m3u8-push-manual').hidden = true;
@@ -9618,7 +10285,15 @@
             candsEl.innerHTML = '';
             this.renderPushTargetBox();
             const useAuthor = !!(p.author && Array.isArray(p.authorKeywords) && p.authorKeywords.length);
-            const list = opts.auto ? p.prefixes.slice() : [p.activePrefix].filter(Boolean);
+            // 默认（automatic）按作者名检索；点击后面的标题关键词候选后，按该标题前缀检索。
+            const activeKind = p.prefixKinds && p.activePrefix ? p.prefixKinds[p.activePrefix] : '';
+            const byAuthor = !!(useAuthor && (opts.auto ? true : (activeKind ? activeKind === 'author' : true)));
+            const titleList = (Array.isArray(p.titlePrefixes) && p.titlePrefixes.length)
+                ? p.titlePrefixes.slice()
+                : (p.prefixes || []).filter(x => !(p.prefixKinds && p.prefixKinds[x] === 'author'));
+            const list = opts.auto
+                ? (byAuthor ? (p.authorKeywords || []).slice() : titleList.slice())
+                : [p.activePrefix].filter(Boolean);
             if (!list.length) {
                 matchEl.className = 'm3u8-push-match warn';
                 matchEl.textContent = '没有可用的匹配关键词，可手动选择文件夹或使用默认目录';
@@ -9631,17 +10306,17 @@
                 let items = [];
                 let foundPrefix = '';
                 let matchErrors = [];
-                if (useAuthor) {
+                if (byAuthor) {
                     const pref = opts.auto ? list[0] : (list[0] || p.author);
                     matchEl.textContent = '正在按作者名「' + pref + '」匹配后端作者文件夹…';
-                    // 作者名优先（含与后端一致的模糊匹配），不按标题前缀兜底自动选择。
+                    // 作者名优先（含与后端一致的模糊匹配），不按标题前缀兜底自动选择；点击标题关键词候选时才按标题前缀检索。
                     const found = await this.searchAuthorFolders(pref);
                     if (seq !== p.searchSeq) return;
-                    items = (found.items || []).map(it => Object.assign({}, it, { matched_prefix: p.author, author_match: true }));
+                    items = (found.items || []).map(it => Object.assign({}, it, { matched_prefix: pref, author_match: true }));
                     foundPrefix = (p.prefixKinds && p.prefixKinds[pref] === 'author') ? pref : '';
                     if (foundPrefix) p.activePrefix = foundPrefix;
                 } else {
-                    matchEl.textContent = opts.auto ? '正在按作品标题前缀自动匹配后端文件夹…' : ('正在检索「' + p.activePrefix + '」匹配的后端文件夹…');
+                    matchEl.textContent = opts.auto ? '正在按作品标题前缀自动匹配后端文件夹…' : ('正在按标题关键词「' + p.activePrefix + '」匹配后端文件夹…');
                     for (const prefix of list) {
                         if (seq !== p.searchSeq) return;
                         const res = await Backend.matchFolders([prefix]);
@@ -9660,17 +10335,17 @@
                 this.renderPushCandidatesInto(candsEl, items, false);
                 if (items.length) {
                     matchEl.className = 'm3u8-push-match ok';
-                    matchEl.textContent = useAuthor
+                    matchEl.textContent = byAuthor
                         ? '已按作者名「' + p.author + '」匹配 ' + items.length + ' 个候选文件夹，已自动选择作者文件夹：'
-                        : '已按「' + (foundPrefix || p.activePrefix || p.title) + '」匹配 ' + items.length + ' 个候选文件夹，请选择保存位置：';
+                        : '已按标题关键词「' + (foundPrefix || p.activePrefix || p.title) + '」匹配 ' + items.length + ' 个候选文件夹，请选择保存位置：';
                     hintEl.textContent = useAuthor
-                        ? '仅按作者名匹配（支持精确 / 模糊匹配）；点击候选可切换，也可用下方「手动选择文件夹」'
+                        ? '默认仅按作者名匹配（支持精确 / 模糊匹配）；点击上方标题关键词候选可按标题前缀匹配，点击候选可切换，也可用下方「手动选择文件夹」'
                         : '点击候选可切换，也可用下方「手动选择文件夹」';
                 } else {
                     matchEl.className = 'm3u8-push-match warn';
-                    if (useAuthor) {
-                        matchEl.textContent = '未找到作者「' + p.author + '」对应的作者文件夹；不会再按标题前缀自动匹配，请手动选择文件夹或使用默认目录';
-                        hintEl.textContent = '可点击下方「手动选择文件夹」选择保存位置';
+                    if (byAuthor) {
+                        matchEl.textContent = '未找到作者「' + p.author + '」对应的作者文件夹；可点击上方标题关键词候选按标题前缀匹配，或手动选择文件夹 / 使用默认目录';
+                        hintEl.textContent = '可点击上方标题关键词候选重试，或用下方「手动选择文件夹」选择保存位置';
                     } else {
                         matchEl.textContent = '没找到匹配「' + (p.activePrefix || p.title) + '」的文件夹，可换一个前缀候选、手动选择或使用默认目录'
                             + (matchErrors.length ? '（' + matchErrors[0] + '）' : '');
@@ -13579,7 +14254,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.7 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
+        console.log('ARK视频下载器 v0.8 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
