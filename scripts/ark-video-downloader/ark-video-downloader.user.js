@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.14
-// @description  v0.14 修复匹配未按后端固定搜索范围执行的问题：Emby/Ark 标题匹配严格限定在后端「M3U8 推送下载」固定搜索目录（本地搜索逐目录传 scope:"dir"+path，只查固定目录）；移除 v0.12/v0.13 的跨范围全局回退、本地根目录全盘遍历与固定范围下的 115 直连兜底；推送/订阅作者文件夹匹配只用后端 match-folders 固定范围结果；匹配缓存按范围隔离并补充诊断提示，恢复 v0.7 的范围规则并保留 v0.13 的并发提速与音量设置
+// @version      0.15
+// @description  v0.15 推送提速：推送弹窗点推送立即中止后台匹配并提交（不再排在慢匹配请求后面等一两分钟），作者文件夹匹配合并为一次请求、去掉失败重试，实时发现只在固定范围内并行执行并限时（演员目录/网盘搜索/本地遍历）+ 60 秒短缓存；播放器：悬浮窗改用视频下方自定义控制条（播放/进度/音量/全屏）不遮挡画面，顶部「新标签打开」改为「PotPlayer播放」，移除「系统默认播放器」选项，hls.js 升级 1.7.5 并改进分片解密/解析失败与网络错误的重试上限和诊断提示
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -67,7 +67,7 @@
     const PlayerLibs = {
         defs: {
             hls: {
-                url: 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js',
+                url: 'https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js',
                 find() {
                     try { if (typeof Hls !== 'undefined' && Hls) return Hls; } catch (_) {}
                     try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.Hls) return unsafeWindow.Hls; } catch (_) {}
@@ -686,13 +686,52 @@
             return !!(this.baseUrl(cfg) && (cfg.apiKey || (cfg.username && cfg.password)));
         },
 
-        rawRequest(method, url, data, token, timeout = 15000, apiKey = '') {
+        // v0.15：可取消请求令牌。推送弹窗新一轮匹配 / 关闭弹窗 / 开始推送时中止仍在途的匹配请求，
+        // 释放浏览器同源连接，避免点推送时 POST 任务排在慢匹配请求后面等一两分钟。
+        createCancelToken() {
+            const cancels = new Set();
+            const token = {
+                aborted: false,
+                onCancel(fn) {
+                    if (token.aborted) { try { fn(); } catch (_) {} return () => {}; }
+                    cancels.add(fn);
+                    return () => { try { cancels.delete(fn); } catch (_) {} };
+                },
+                abort() {
+                    if (token.aborted) return;
+                    token.aborted = true;
+                    Array.from(cancels).forEach(fn => { try { fn(); } catch (_) {} });
+                    cancels.clear();
+                }
+            };
+            return token;
+        },
+        abortError() {
+            const err = new Error('请求已取消');
+            err.aborted = true;
+            return err;
+        },
+        isAbortError(err) {
+            return !!(err && (err.aborted || err.name === 'AbortError'));
+        },
+
+        rawRequest(method, url, data, token, timeout = 15000, apiKey = '', ctrl = null) {
             return new Promise((resolve, reject) => {
+                if (ctrl && ctrl.aborted) { reject(this.abortError()); return; }
                 const headers = {};
                 if (data !== undefined && data !== null) headers['Content-Type'] = 'application/json';
                 if (apiKey) headers['X-API-Key'] = apiKey;
                 else if (token) headers['X-Auth-Token'] = token;
-                GM_xmlhttpRequest({
+                let settled = false;
+                let handle = null;
+                let offCancel = null;
+                const done = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    if (offCancel) { try { offCancel(); } catch (_) {} offCancel = null; }
+                    fn(value);
+                };
+                handle = GM_xmlhttpRequest({
                     method,
                     url,
                     headers,
@@ -701,11 +740,18 @@
                     onload: (res) => {
                         let parsed = null;
                         try { parsed = JSON.parse(res.responseText || 'null'); } catch (_) {}
-                        resolve({ status: res.status, ok: res.status >= 200 && res.status < 300, data: parsed });
+                        done(resolve, { status: res.status, ok: res.status >= 200 && res.status < 300, data: parsed });
                     },
-                    onerror: () => reject(new Error('无法连接后端，请检查地址与网络')),
-                    ontimeout: () => reject(new Error('后端请求超时'))
+                    onerror: () => done(reject, new Error('无法连接后端，请检查地址与网络')),
+                    ontimeout: () => done(reject, new Error('后端请求超时')),
+                    onabort: () => done(reject, this.abortError())
                 });
+                if (ctrl) {
+                    offCancel = ctrl.onCancel(() => {
+                        try { if (handle && typeof handle.abort === 'function') handle.abort(); } catch (_) {}
+                        done(reject, this.abortError());
+                    });
+                }
             });
         },
         async login(cfg) {
@@ -732,14 +778,17 @@
             return { cfg: this.getConfig(), token, apiKey: '' };
         },
 
-        async call(method, path, data, retry = true, timeout = 15000) {
+        async call(method, path, data, retry = true, timeout = 15000, ctrl = null) {
+            if (ctrl && ctrl.aborted) throw this.abortError();
             const { cfg, token, apiKey } = await this.ensureToken();
+            if (ctrl && ctrl.aborted) throw this.abortError();
             const base = this.baseUrl(cfg);
-            let res = await this.rawRequest(method, base + path, data, token, timeout, apiKey);
+            let res = await this.rawRequest(method, base + path, data, token, timeout, apiKey, ctrl);
             if (res.status === 401 && retry && !apiKey && cfg.username && cfg.password) {
+                if (ctrl && ctrl.aborted) throw this.abortError();
                 const fresh = await this.login(cfg);
                 this.saveConfig({ token: fresh });
-                res = await this.rawRequest(method, base + path, data, fresh, timeout);
+                res = await this.rawRequest(method, base + path, data, fresh, timeout, '', ctrl);
             }
             if (!res.ok || (res.data && res.data.ok === false)) {
                 throw new Error((res.data && res.data.error) || `请求失败 (HTTP ${res.status})`);
@@ -758,7 +807,7 @@
                 path: String(target.path || '').replace(/^\/+|\/+$/g, '')
             };
         },
-        async pushVideo(url, title, target, resolution) {
+        async pushVideo(url, title, target, resolution, ctrl = null) {
             const body = {
                 url,
                 title: title || Utils.extractTitle(),
@@ -772,7 +821,8 @@
             body['coo' + 'kie'] = document.cookie || '';
             const t = this.buildPushTarget(target);
             if (t) body.target = t;
-            return this.call('POST', '/api/downloader/tasks', body);
+            // v0.15：推送任务单独放宽到 30 秒超时（云端目标目录解析可能稍慢），并支持取消令牌。
+            return this.call('POST', '/api/downloader/tasks', body, true, 30000, ctrl);
         },
         async getSettings() {
             return this.call('GET', '/api/downloader/settings');
@@ -794,7 +844,7 @@
             try { if (this._matchCache) this._matchCache.clear(); } catch (_) {}
         },
         async matchFolders(prefixes, accountId, options) {
-            const arr = (Array.isArray(prefixes) ? prefixes : [prefixes]).map(x => String(x || '').trim()).filter(Boolean);
+            const arr = (Array.isArray(prefixes) ? prefixes : [prefixes]).map(x => String(x || '').trim()).filter(Boolean).slice(0, 8);
             const payload = { prefixes: arr, limit: 40 };
             const aid = Number(accountId);
             if (Number.isFinite(aid) && aid !== 0) payload.account_id = aid;
@@ -802,18 +852,17 @@
             if (opt.ignoreScope) payload.ignore_scope = true;
             else if (opt.scopeMode) payload.scope_mode = String(opt.scopeMode);
             if (opt.volume) payload.volume = opt.volume;
+            const ctrl = opt.ctrl || null;
+            if (ctrl && ctrl.aborted) throw this.abortError();
             // 短缓存（30 秒）：反复点同一个关键词候选 / 刷新弹窗时不重复请求后端，点击秒回。
             if (!this._matchCache) this._matchCache = new Map();
             const cacheKey = JSON.stringify([arr, Number.isFinite(aid) ? aid : 0, opt.ignoreScope ? 1 : 0, opt.scopeMode || '', opt.volume || null]);
             const hit = this._matchCache.get(cacheKey);
             if (hit && Date.now() - hit.ts < 30000) return hit.data;
-            let data = null;
-            try {
-                data = await this.call('POST', '/api/downloader/match-folders', payload);
-            } catch (err) {
-                // 后端繁忙/偶发超时时自动再试一次，避免“匹配半天最后匹配不到”。
-                data = await this.call('POST', '/api/downloader/match-folders', payload);
-            }
+            // v0.15：后端 match_folders 只取前 8 个前缀，这里先截断；失败后不再无条件重试
+            // （401 由 call 处理；超时/断网直接抛出，避免一次匹配最长等 2×15 秒）。
+            const timeout = Math.max(1000, Number(opt.timeout) || 12000);
+            const data = await this.call('POST', '/api/downloader/match-folders', payload, true, timeout, ctrl);
             try {
                 this._matchCache.set(cacheKey, { ts: Date.now(), data });
                 if (this._matchCache.size > 80) this._matchCache.delete(this._matchCache.keys().next().value);
@@ -823,12 +872,12 @@
         // v0.14：严格遵循后端「M3U8 推送下载 → 自动文件夹匹配」的固定搜索范围（downloader_match_scope）。
         // 自动匹配只调用 /api/downloader/match-folders，由后端按固定范围过滤；不再带 ignore_scope 做全局回退，
         // 也不会再出现固定范围外（全局）的候选文件夹。只有手动搜索文件夹时才显式传 ignoreScope。
-        async listDirs(accountId, parentId, path) {
+        async listDirs(accountId, parentId, path, ctrl = null, timeout = 15000) {
             return this.call('POST', '/api/litepan/list', {
                 account_id: Number(accountId) || 0,
                 parent_id: parentId || '',
                 path: path || ''
-            });
+            }, true, timeout, ctrl);
         },
         async createFolder(accountId, parentId, name) {
             return this.call('POST', '/api/litepan/create-folder', {
@@ -4031,7 +4080,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.14</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.15</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4264,8 +4313,28 @@
                 #m3u8-downloader-pro-container .m3u8-player-head-actions { display:flex; align-items:center; gap:6px; flex:none; }
                 #m3u8-downloader-pro-container .m3u8-player-head-btn { all:unset; box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; height:28px; padding:0 10px; border:1px solid rgba(148,163,184,.24); border-radius:8px; background:rgba(255,255,255,.06); color:#dbe6f7; font-family:inherit; font-size:10.5px; font-weight:650; cursor:pointer; white-space:nowrap; transition:background .14s,border-color .14s,color .14s; }
                 #m3u8-downloader-pro-container .m3u8-player-head-btn:hover { background:rgba(255,255,255,.12); border-color:rgba(148,163,184,.4); color:#fff; }
-                #m3u8-downloader-pro-container .m3u8-player-stage { position:relative; flex:1; min-height:200px; display:flex; align-items:center; justify-content:center; background:#000; }
-                #m3u8-downloader-pro-container #m3u8-player-video { display:block; width:100%; max-height:74vh; background:#000; outline:none; }
+                #m3u8-downloader-pro-container .m3u8-player-stage { position:relative; flex:1 1 auto; min-height:0; display:flex; align-items:center; justify-content:center; background:#000; overflow:hidden; }
+                #m3u8-downloader-pro-container #m3u8-player-video { display:block; width:100%; max-height:min(68vh,calc(92vh - 190px)); background:#000; outline:none; cursor:pointer; }
+                #m3u8-downloader-pro-container .m3u8-player-dialog:fullscreen { width:100vw; height:100vh; max-height:none; border-radius:0; border:0; }
+                #m3u8-downloader-pro-container .m3u8-player-dialog:fullscreen #m3u8-player-video { max-height:calc(100vh - 160px); }
+                /* v0.15：自定义控制条放在视频下方（独立一行，不覆盖画面） */
+                #m3u8-downloader-pro-container .m3u8-player-controls { flex:none; display:flex; align-items:center; gap:8px; padding:8px 12px; border-top:1px solid rgba(148,163,184,.1); background:linear-gradient(180deg,#0b1120,#0a1020); }
+                #m3u8-downloader-pro-container .m3u8-player-ctrl-btn { all:unset; box-sizing:border-box; flex:none; width:30px; height:30px; display:inline-flex; align-items:center; justify-content:center; border-radius:8px; background:rgba(255,255,255,.06); border:1px solid rgba(148,163,184,.2); color:#dbe6f7; font-family:inherit; font-size:12.5px; line-height:1; cursor:pointer; transition:background .14s,border-color .14s,color .14s; }
+                #m3u8-downloader-pro-container .m3u8-player-ctrl-btn:hover { background:rgba(255,255,255,.14); border-color:rgba(148,163,184,.42); color:#fff; }
+                #m3u8-downloader-pro-container .m3u8-player-time { flex:none; min-width:38px; color:#9fb0c9; font-size:10.5px; font-variant-numeric:tabular-nums; text-align:center; white-space:nowrap; }
+                #m3u8-downloader-pro-container .m3u8-player-seek { flex:1 1 auto; min-width:60px; height:18px; margin:0; background:transparent; cursor:pointer; -webkit-appearance:none; appearance:none; }
+                #m3u8-downloader-pro-container .m3u8-player-seek::-webkit-slider-runnable-track { height:4px; border-radius:999px; background:linear-gradient(90deg,#6366f1 var(--seek-pct,0%),rgba(148,163,184,.3) var(--seek-pct,0%)); }
+                #m3u8-downloader-pro-container .m3u8-player-seek::-webkit-slider-thumb { -webkit-appearance:none; appearance:none; width:12px; height:12px; margin-top:-4px; border-radius:50%; background:#fff; box-shadow:0 0 0 2px rgba(99,102,241,.55); }
+                #m3u8-downloader-pro-container .m3u8-player-seek::-moz-range-track { height:4px; border-radius:999px; background:rgba(148,163,184,.3); }
+                #m3u8-downloader-pro-container .m3u8-player-seek::-moz-range-progress { height:4px; border-radius:999px; background:#6366f1; }
+                #m3u8-downloader-pro-container .m3u8-player-seek::-moz-range-thumb { width:12px; height:12px; border:none; border-radius:50%; background:#fff; }
+                #m3u8-downloader-pro-container .m3u8-player-seek:disabled { opacity:.45; cursor:default; }
+                #m3u8-downloader-pro-container .m3u8-player-vol { flex:none; width:72px; height:18px; margin:0; background:transparent; cursor:pointer; -webkit-appearance:none; appearance:none; }
+                #m3u8-downloader-pro-container .m3u8-player-vol::-webkit-slider-runnable-track { height:4px; border-radius:999px; background:linear-gradient(90deg,#38bdf8 var(--vol-pct,100%),rgba(148,163,184,.3) var(--vol-pct,100%)); }
+                #m3u8-downloader-pro-container .m3u8-player-vol::-webkit-slider-thumb { -webkit-appearance:none; appearance:none; width:11px; height:11px; margin-top:-3.5px; border-radius:50%; background:#fff; box-shadow:0 0 0 2px rgba(56,189,248,.5); }
+                #m3u8-downloader-pro-container .m3u8-player-vol::-moz-range-track { height:4px; border-radius:999px; background:rgba(148,163,184,.3); }
+                #m3u8-downloader-pro-container .m3u8-player-vol::-moz-range-progress { height:4px; border-radius:999px; background:#38bdf8; }
+                #m3u8-downloader-pro-container .m3u8-player-vol::-moz-range-thumb { width:11px; height:11px; border:none; border-radius:50%; background:#fff; }
                 #m3u8-downloader-pro-container .m3u8-player-msg { position:absolute; inset:0; display:none; align-items:center; justify-content:center; padding:24px; background:rgba(2,6,16,.78); color:#fca5a5; font-size:12.5px; line-height:1.6; text-align:center; pointer-events:none; }
                 #m3u8-downloader-pro-container .m3u8-player-foot { min-height:30px; padding:8px 14px; color:#8b9ab3; font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-top:1px solid rgba(148,163,184,.08); }
                 #m3u8-downloader-pro-container .m3u8-player-playlist { display:flex; align-items:center; gap:6px; padding:9px 12px; overflow-x:auto; overflow-y:hidden; border-top:1px solid rgba(148,163,184,.08); background:rgba(8,12,24,.55); scrollbar-width:thin; scrollbar-color:#36435d transparent; }
@@ -4770,7 +4839,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.14 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.15 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -4842,14 +4911,13 @@
                             <div class="m3u8-settings-card" id="m3u8-player-settings">
                                 <div class="m3u8-settings-card-head">
                                     <span class="m3u8-settings-card-ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.6"></circle><path d="M10 8.4 15.6 12 10 15.6z" fill="currentColor" stroke="none"></path></svg></span>
-                                    <div class="m3u8-settings-card-copy"><div class="m3u8-settings-card-title">播放设置</div><div class="m3u8-settings-card-sub">点击「播放」时的播放方式，可选内置悬浮窗、PotPlayer 或系统默认播放器</div></div>
+                                    <div class="m3u8-settings-card-copy"><div class="m3u8-settings-card-title">播放设置</div><div class="m3u8-settings-card-sub">点击「播放」时的播放方式，可选内置悬浮窗或 PotPlayer</div></div>
                                 </div>
                                 <div class="m3u8-settings-field">
                                     <label for="setting-external-player">播放器</label>
                                     <select id="setting-external-player" autocomplete="off">
                                         <option value="builtin">内置悬浮播放窗（默认）</option>
                                         <option value="potplayer">PotPlayer（外部播放器）</option>
-                                        <option value="system">系统默认播放器</option>
                                     </select>
                                 </div>
                                 <div class="m3u8-settings-field">
@@ -5361,7 +5429,7 @@
                 const floatingColor = this.normalizeHexColor(floatColorEl?.value, '#f43f5e');
                 const subFloatingColor = this.normalizeHexColor(subFloatColorEl?.value, '#f59e0b');
                 const externalPlayerRaw = this.settingsPanel.querySelector('#setting-external-player')?.value;
-                const externalPlayer = ['builtin', 'potplayer', 'system'].includes(externalPlayerRaw) ? externalPlayerRaw : 'builtin';
+                const externalPlayer = ['builtin', 'potplayer'].includes(externalPlayerRaw) ? externalPlayerRaw : 'builtin';
                 const playerVolumeRaw = parseInt(this.settingsPanel.querySelector('#setting-player-volume')?.value, 10);
                 const playerVolume = Number.isFinite(playerVolumeRaw) ? Math.max(0, Math.min(100, playerVolumeRaw)) : 100;
                 const playerMuted = this.settingsPanel.querySelector('#setting-player-muted') ? !!this.settingsPanel.querySelector('#setting-player-muted').checked : true;
@@ -5704,7 +5772,7 @@
             this.settingsPanel.querySelector('#setting-concurrent').value = config.maxConcurrent;
             this.settingsPanel.querySelector('#setting-concurrent-val').textContent = config.maxConcurrent;
             const externalPlayerEl = this.settingsPanel.querySelector('#setting-external-player');
-            if (externalPlayerEl) externalPlayerEl.value = ['builtin', 'potplayer', 'system'].includes(config.externalPlayer) ? config.externalPlayer : 'builtin';
+            if (externalPlayerEl) externalPlayerEl.value = ['builtin', 'potplayer'].includes(config.externalPlayer) ? config.externalPlayer : 'builtin';
             const playerVolumeEl = this.settingsPanel.querySelector('#setting-player-volume');
             const playerVolumeValEl = this.settingsPanel.querySelector('#setting-player-volume-val');
             const initPlayerVolume = Number.isFinite(Number(config.playerVolume)) ? Math.max(0, Math.min(100, Math.round(Number(config.playerVolume)))) : 100;
@@ -6524,6 +6592,10 @@
                 html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-head-btn:hover { background:#f8fafc !important; color:#0f172a !important; }
                 html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-foot { color:#64748b !important; border-top-color:rgba(15,23,42,.08) !important; }
                 html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-playlist { background:#f8fafc !important; border-top-color:rgba(15,23,42,.08) !important; }
+                html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-controls { background:#ffffff !important; border-top-color:rgba(15,23,42,.08) !important; }
+                html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-ctrl-btn { border-color:#e2e8f0 !important; background:#ffffff !important; color:#334155 !important; }
+                html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-ctrl-btn:hover { background:#f1f5f9 !important; color:#0f172a !important; }
+                html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-player-time { color:#64748b !important; }
                 html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-ppl-label { color:#64748b !important; }
                 html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-ppl-btn { border-color:#e2e8f0 !important; background:#ffffff !important; color:#334155 !important; }
                 html[data-ark-ui-theme="light"] #m3u8-downloader-pro-container .m3u8-ppl-btn:hover { background:#f1f5f9 !important; color:#0f172a !important; }
@@ -7232,7 +7304,8 @@
                 const p = this.pushState;
                 if (!p) return;
                 Backend.clearMatchCache();
-                this.matchPushFolders({ auto: true });
+                if (this._liveAuthorCache) { try { this._liveAuthorCache.clear(); } catch (_) {} }
+                this.matchPushFolders({ auto: true, refresh: true });
             });
             q('#m3u8-push-manual-toggle').addEventListener('click', () => {
                 const box = q('#m3u8-push-manual');
@@ -7252,7 +7325,10 @@
 
         closePushModal() {
             if (!this.pushModal) return;
-            if (this.pushState) this.pushState.searchSeq = (this.pushState.searchSeq || 0) + 1;
+            if (this.pushState) {
+                this.pushState.searchSeq = (this.pushState.searchSeq || 0) + 1;
+                if (this.pushState.matchCtrl) { try { this.pushState.matchCtrl.abort(); } catch (_) {} this.pushState.matchCtrl = null; }
+            }
             this.pushModal.style.display = 'none';
             this.pushState = null;
             this.restoreAfterOverlay();
@@ -7738,7 +7814,7 @@
                 this.subRenderTargetBox();
                 this.subUpdateStyleControls();
             });
-            q('#m3u8-sub-match-refresh').addEventListener('click', () => { Backend.clearMatchCache(); this.subAutoMatch(); });
+            q('#m3u8-sub-match-refresh').addEventListener('click', () => { Backend.clearMatchCache(); if (this._liveAuthorCache) { try { this._liveAuthorCache.clear(); } catch (_) {} } this.subAutoMatch(); });
             q('#m3u8-sub-prefixes').addEventListener('click', (e) => {
                 const btn = e.target.closest('[data-prefix-idx]');
                 const st = this.subState;
@@ -10031,13 +10107,22 @@
                         <div class="m3u8-player-head-actions">
                             <button type="button" class="m3u8-player-head-btn" id="m3u8-player-mute" title="当前静音，点击开启声音">🔇 静音</button>
                             <button type="button" class="m3u8-player-head-btn" id="m3u8-player-folder" style="display:none">所在目录</button>
-                            <button type="button" class="m3u8-player-head-btn" id="m3u8-player-newtab" style="display:none">新标签打开</button>
+                            <button type="button" class="m3u8-player-head-btn" id="m3u8-player-newtab" style="display:none" title="用 PotPlayer 打开当前视频">PotPlayer播放</button>
                             <button type="button" class="m3u8-icon-btn" id="m3u8-player-close" aria-label="关闭播放器">✕</button>
                         </div>
                     </div>
                     <div class="m3u8-player-stage">
-                        <video id="m3u8-player-video" controls playsinline preload="metadata"></video>
+                        <video id="m3u8-player-video" playsinline preload="metadata"></video>
                         <div class="m3u8-player-msg" id="m3u8-player-msg"></div>
+                    </div>
+                    <div class="m3u8-player-controls" id="m3u8-player-controls">
+                        <button type="button" class="m3u8-player-ctrl-btn" id="m3u8-player-play" aria-label="播放/暂停" title="播放">▶</button>
+                        <span class="m3u8-player-time" id="m3u8-player-time-cur">0:00</span>
+                        <input type="range" class="m3u8-player-seek" id="m3u8-player-seek" min="0" max="1000" step="1" value="0" disabled aria-label="播放进度">
+                        <span class="m3u8-player-time" id="m3u8-player-time-dur">--:--</span>
+                        <button type="button" class="m3u8-player-ctrl-btn" id="m3u8-player-mute2" aria-label="静音/取消静音" title="当前静音，点击开启声音">🔇</button>
+                        <input type="range" class="m3u8-player-vol" id="m3u8-player-vol" min="0" max="100" step="1" value="100" aria-label="音量">
+                        <button type="button" class="m3u8-player-ctrl-btn" id="m3u8-player-full" aria-label="全屏" title="全屏">⛶</button>
                     </div>
                     <div class="m3u8-player-playlist" id="m3u8-player-playlist" hidden></div>
                     <div class="m3u8-player-foot" id="m3u8-player-foot"></div>
@@ -10066,14 +10151,18 @@
                 if (url) window.open(url, '_blank', 'noopener');
                 else this.showToast('无法生成 Ark 目录链接', 2400);
             });
+            // v0.15：原「新标签打开」改为「PotPlayer播放」：把当前播放地址 + UA/Referer/标题写入剪贴板并用 potplayer 协议唤起。
             this.playerModal.querySelector('#m3u8-player-newtab').addEventListener('click', () => {
                 const url = this._playerContext && this._playerContext.url;
-                if (url) window.open(url, '_blank', 'noopener');
+                if (!url) { this.showToast('当前视频还没有可用的播放地址', 2400); return; }
+                const titleEl = this.playerModal.querySelector('#m3u8-player-title');
+                this.playWithPotPlayer(url, (titleEl && titleEl.textContent) || '');
             });
             this.playerModal.addEventListener('mousedown', (e) => { if (e.target === this.playerModal) this.closePlayer(); });
             document.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape' && this.playerModal && this.playerModal.style.display === 'flex') this.closePlayer();
             });
+            this.bindPlayerControls();
         }
 
         closePlayer() {
@@ -10106,6 +10195,7 @@
             this._playerPlaylist = null;
             this._playerCurrentUrl = '';
             this._playerContext = null;
+            this.resetPlayerControls();
             this.restoreAfterOverlay();
         }
 
@@ -10181,6 +10271,180 @@
             } catch (_) {}
         }
 
+        // v0.15：悬浮窗自定义控制条（位于视频下方、独立一行，不遮挡画面）：
+        // 播放/暂停、可拖动进度条、当前/总时长、音量滑块、静音、全屏；拖动进度条时不会被 timeupdate 回写打断。
+        bindPlayerControls() {
+            if (!this.playerModal || this.playerModal.dataset.controlsBound === '1') return;
+            const q = sel => this.playerModal.querySelector(sel);
+            const video = q('#m3u8-player-video');
+            const playBtn = q('#m3u8-player-play');
+            const seekEl = q('#m3u8-player-seek');
+            const curEl = q('#m3u8-player-time-cur');
+            const durEl = q('#m3u8-player-time-dur');
+            const volEl = q('#m3u8-player-vol');
+            const muteBtn = q('#m3u8-player-mute2');
+            const fullBtn = q('#m3u8-player-full');
+            if (!video || !playBtn || !seekEl) return;
+            this.playerModal.dataset.controlsBound = '1';
+            const fmt = (sec, allowZero) => {
+                const n = Number(sec);
+                if (!Number.isFinite(n) || n < 0) return allowZero ? '0:00' : '--:--';
+                return Utils.formatDurationClock(n) || '0:00';
+            };
+            const setPct = (el, pct) => {
+                if (!el) return;
+                const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+                try { el.style.setProperty('--seek-pct', clamped.toFixed(2) + '%'); el.style.setProperty('--vol-pct', clamped.toFixed(2) + '%'); } catch (_) {}
+            };
+            const isOpen = () => !!(this.playerModal && this.playerModal.style.display === 'flex' && this._playerCurrentUrl);
+            const syncPlayIcon = () => {
+                const playing = !video.paused && !video.ended;
+                playBtn.textContent = playing ? '❚❚' : '▶';
+                playBtn.title = playing ? '暂停' : '播放';
+            };
+            const syncProgress = () => {
+                const dur = Number(video.duration);
+                const hasDur = Number.isFinite(dur) && dur > 0;
+                if (durEl) durEl.textContent = hasDur ? fmt(dur) : '--:--';
+                seekEl.disabled = !hasDur;
+                if (this._playerSeeking) return;
+                const t = Number(video.currentTime) || 0;
+                const ratio = hasDur ? Math.max(0, Math.min(1, t / dur)) : 0;
+                if (curEl) curEl.textContent = fmt(hasDur ? Math.min(t, dur) : t, true);
+                seekEl.value = String(Math.round(ratio * 1000));
+                setPct(seekEl, ratio * 100);
+            };
+            const syncVolume = () => {
+                const muted = !!(video.muted || video.volume === 0);
+                const volPct = Math.round((video.muted ? 0 : Math.max(0, Math.min(1, Number(video.volume) || 0))) * 100);
+                if (volEl && !this._playerVolDragging) volEl.value = String(volPct);
+                setPct(volEl, volPct);
+                if (muteBtn) {
+                    muteBtn.textContent = muted ? '🔇' : '🔊';
+                    muteBtn.title = muted ? '当前静音，点击开启声音' : '当前有声，点击静音';
+                }
+                this.updatePlayerMuteButton(video);
+            };
+            const togglePlay = () => {
+                if (video.paused || video.ended) this.playVideoWithAudioFallback(video);
+                else { try { video.pause(); } catch (_) {} }
+            };
+            const applySeekFromSlider = () => {
+                const dur = Number(video.duration);
+                if (!Number.isFinite(dur) || dur <= 0) return;
+                const ratio = Math.max(0, Math.min(1, (Number(seekEl.value) || 0) / 1000));
+                if (curEl) curEl.textContent = fmt(dur * ratio, true);
+                setPct(seekEl, ratio * 100);
+                try { video.currentTime = dur * ratio; } catch (_) {}
+            };
+            this.applyPlayerSeekFromSlider = applySeekFromSlider;
+            playBtn.addEventListener('click', togglePlay);
+            video.addEventListener('click', togglePlay);
+            video.addEventListener('play', syncPlayIcon);
+            video.addEventListener('pause', syncPlayIcon);
+            video.addEventListener('ended', () => { syncPlayIcon(); syncProgress(); });
+            video.addEventListener('loadedmetadata', syncProgress);
+            video.addEventListener('durationchange', syncProgress);
+            video.addEventListener('timeupdate', syncProgress);
+            video.addEventListener('seeked', syncProgress);
+            video.addEventListener('volumechange', syncVolume);
+            // 进度条：按下 → 拖动期间暂停 timeupdate 回写、实时 seek；松开/失焦 → 恢复。
+            const beginSeek = () => { this._playerSeeking = true; };
+            const endSeek = () => {
+                if (!this._playerSeeking) return;
+                this._playerSeeking = false;
+                applySeekFromSlider();
+                syncProgress();
+            };
+            seekEl.addEventListener('pointerdown', beginSeek);
+            seekEl.addEventListener('mousedown', beginSeek);
+            seekEl.addEventListener('touchstart', beginSeek, { passive: true });
+            seekEl.addEventListener('input', () => {
+                // 键盘方向键 / 直接点轨道（没有 pointerdown 事件）也按拖动处理。
+                if (!this._playerSeeking) this._playerSeeking = true;
+                applySeekFromSlider();
+            });
+            seekEl.addEventListener('change', endSeek);
+            seekEl.addEventListener('pointerup', endSeek);
+            seekEl.addEventListener('mouseup', endSeek);
+            seekEl.addEventListener('touchend', endSeek);
+            seekEl.addEventListener('pointercancel', endSeek);
+            seekEl.addEventListener('blur', endSeek);
+            window.addEventListener('pointerup', endSeek, true);
+            if (volEl) {
+                volEl.addEventListener('pointerdown', () => { this._playerVolDragging = true; });
+                volEl.addEventListener('mousedown', () => { this._playerVolDragging = true; });
+                volEl.addEventListener('input', () => {
+                    const v = Math.max(0, Math.min(100, Number(volEl.value) || 0)) / 100;
+                    try { video.volume = v; if (v > 0) video.muted = false; } catch (_) {}
+                    setPct(volEl, v * 100);
+                    syncVolume();
+                });
+                const endVol = () => { this._playerVolDragging = false; };
+                volEl.addEventListener('change', endVol);
+                volEl.addEventListener('pointerup', endVol);
+                volEl.addEventListener('mouseup', endVol);
+                volEl.addEventListener('touchend', endVol);
+                window.addEventListener('pointerup', () => { this._playerVolDragging = false; }, true);
+            }
+            if (muteBtn) {
+                muteBtn.addEventListener('click', () => {
+                    video.muted = !video.muted;
+                    if (!video.muted && video.volume <= 0) {
+                        const defVol = this.getPlayerAudioDefaults().volume;
+                        video.volume = (defVol > 0 ? defVol : 100) / 100;
+                    }
+                    syncVolume();
+                });
+            }
+            const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+            const syncFullIcon = () => {
+                if (!fullBtn) return;
+                fullBtn.textContent = isFull() ? '⤢' : '⛶';
+                fullBtn.title = isFull() ? '退出全屏' : '全屏';
+            };
+            if (fullBtn) {
+                fullBtn.addEventListener('click', () => {
+                    const dlg = this.playerModal && this.playerModal.querySelector('.m3u8-player-dialog');
+                    if (!dlg) return;
+                    try {
+                        if (isFull()) {
+                            const ex = document.exitFullscreen || document.webkitExitFullscreen;
+                            if (ex) { const p = ex.call(document); if (p && p.catch) p.catch(() => {}); }
+                        } else {
+                            const rq = dlg.requestFullscreen || dlg.webkitRequestFullscreen;
+                            if (rq) { const p = rq.call(dlg); if (p && p.catch) p.catch(() => {}); }
+                        }
+                    } catch (_) {}
+                });
+            }
+            document.addEventListener('fullscreenchange', syncFullIcon);
+            document.addEventListener('webkitfullscreenchange', syncFullIcon);
+            this._playerIsOpen = isOpen;
+            this.resetPlayerControls();
+        }
+
+        resetPlayerControls() {
+            this._playerSeeking = false;
+            this._playerVolDragging = false;
+            if (!this.playerModal) return;
+            const q = sel => this.playerModal.querySelector(sel);
+            const seekEl = q('#m3u8-player-seek');
+            const curEl = q('#m3u8-player-time-cur');
+            const durEl = q('#m3u8-player-time-dur');
+            const playBtn = q('#m3u8-player-play');
+            const volEl = q('#m3u8-player-vol');
+            if (seekEl) {
+                seekEl.value = '0';
+                seekEl.disabled = true;
+                try { seekEl.style.setProperty('--seek-pct', '0%'); } catch (_) {}
+            }
+            if (curEl) curEl.textContent = '0:00';
+            if (durEl) durEl.textContent = '--:--';
+            if (playBtn) { playBtn.textContent = '▶'; playBtn.title = '播放'; }
+            if (volEl) { try { volEl.style.setProperty('--vol-pct', '100%'); } catch (_) {} }
+        }
+
         showPlayerMessage(text) {
             const msg = this.playerModal?.querySelector('#m3u8-player-msg');
             if (!msg) { if (text) this.showToast(text, 3200); return; }
@@ -10217,7 +10481,7 @@
                 try { pathname = new URL(url).pathname; } catch (_) {}
                 if (String(info.kind || '').toLowerCase() === 'player' || /\/player\/?$/i.test(pathname)) {
                     window.open(url, '_blank', 'noopener');
-                    this.showPlayerMessage('已在新标签打开播放器');
+                    this.showPlayerMessage('该视频需要网页播放器播放，已在新标签打开');
                     return;
                 }
                 this.showPlayerMessage('');
@@ -10233,7 +10497,7 @@
                         foot.textContent = rest.concat(bits).join(' · ');
                     }
                 };
-                video.onerror = () => this.showPlayerMessage('浏览器无法直接播放该视频，请点击右上角「新标签打开」或使用本地播放器');
+                video.onerror = () => this.showPlayerMessage('浏览器无法直接播放该视频，可点击右上角「PotPlayer播放」或下载到本地');
                 video.src = url;
                 this.playVideoWithAudioFallback(video);
                 if (!ctx.meta) {
@@ -10518,13 +10782,9 @@
             if (!target) { this.showToast('没有可播放的视频地址', 2400); return; }
             const name = title || Utils.extractTitle();
             const cfg = Utils.getConfig();
-            const mode = ['potplayer', 'system'].includes(cfg.externalPlayer) ? cfg.externalPlayer : 'builtin';
+            // v0.15：移除「系统默认播放器」选项，只保留内置悬浮窗与 PotPlayer（旧配置里的 system 按内置处理）。
+            const mode = cfg.externalPlayer === 'potplayer' ? 'potplayer' : 'builtin';
             if (mode === 'potplayer') { this.playWithPotPlayer(target, name); return; }
-            if (mode === 'system') {
-                try { window.open(target, '_blank', 'noopener'); } catch (_) {}
-                this.showToast('已在新标签打开视频链接', 2400);
-                return;
-            }
             const o = opts && typeof opts === 'object' ? opts : {};
             let playlist = Array.isArray(o.playlist) ? o.playlist.filter(it => it && it.url) : null;
             if (!playlist || !playlist.length) {
@@ -10615,24 +10875,71 @@
                 }
                 if (HlsLib && typeof HlsLib.isSupported === 'function' && HlsLib.isSupported()) {
                     try {
-                        const hls = new HlsLib({ enableWorker: true, lowLatencyMode: false });
+                        // v0.15：升级 hls.js 1.7.5；关闭无限重试，改为有上限的加载重试 + 明确的失败诊断提示，
+                        // 避免遇到坏流（密钥与分片不匹配、加密方式不支持、源站文件失效）时一直转圈或只报模糊的 fatal 错误。
+                        const hls = new HlsLib({ enableWorker: true, lowLatencyMode: false, manifestLoadingMaxRetry: 1, levelLoadingMaxRetry: 1, fragLoadingMaxRetry: 1 });
                         this.playerHls = hls;
+                        const state = { networkRetries: 0, parseFails: 0, failed: false, retrying: false };
+                        const fail = (text) => {
+                            if (state.failed) return;
+                            state.failed = true;
+                            this.showPlayerMessage(text);
+                        };
+                        const clearRetry = () => {
+                            if (!state.retrying || state.failed) return;
+                            state.retrying = false;
+                            this.showPlayerMessage('');
+                        };
+                        const decryptMsg = '播放失败：视频分片解密失败（播放列表密钥与分片不匹配或源站文件已失效），内置播放器无法播放；可点击右上角「PotPlayer播放」或下载到本地';
+                        const parseMsg = '播放失败：视频分片解析失败（分片损坏、加密方式不受支持或源站文件已失效），内置播放器无法播放；可点击右上角「PotPlayer播放」或下载到本地';
                         if (HlsLib.Events && HlsLib.Events.ERROR) {
                             hls.on(HlsLib.Events.ERROR, (ev, data) => {
-                                if (!data || !data.fatal) return;
-                                if (data.type && HlsLib.ErrorTypes && data.type === HlsLib.ErrorTypes.NETWORK_ERROR) {
-                                    try { hls.startLoad(); return; } catch (_) {}
+                                if (!data || state.failed) return;
+                                const details = String(data.details || '');
+                                const eTypes = HlsLib.ErrorTypes || {};
+                                const isNet = !!(data.type && eTypes.NETWORK_ERROR && data.type === eTypes.NETWORK_ERROR);
+                                const isMedia = !!(data.type && eTypes.MEDIA_ERROR && data.type === eTypes.MEDIA_ERROR);
+                                const isCrypto = /decrypt/i.test(details) || /decrypt/i.test(String(data.err && data.err.message || ''));
+                                const isFragParse = /fragParsingError|fragDecryptError/i.test(details) || /Failed to find demuxer|decrypt/i.test(String(data.err && data.err.message || '') + ' ' + String(data.reason || ''));
+                                if (!data.fatal) {
+                                    if (isMedia || isCrypto || isFragParse) {
+                                        state.parseFails += 1;
+                                        // 连续多个分片解析/解密失败：该流本身无法解密或分片已损坏，直接给出明确诊断，不等它无限重试。
+                                        if (state.parseFails >= 3) fail(isCrypto ? decryptMsg : parseMsg);
+                                    } else if (isNet && state.parseFails > 0) {
+                                        fail('播放失败：视频流加载或解析失败（' + (details || '网络错误') + '），可点击右上角「PotPlayer播放」或下载到本地');
+                                    }
+                                    return;
                                 }
-                                this.showPlayerMessage('播放失败：' + (data.details || '视频流加载失败') + '，可点击右上角「新标签打开」或下载到本地');
+                                if (isNet && !isFragParse && !isCrypto && state.parseFails === 0 && state.networkRetries < 2) {
+                                    state.networkRetries += 1;
+                                    state.retrying = true;
+                                    this.showPlayerMessage('视频流加载失败，正在重试（' + state.networkRetries + '/2）…');
+                                    try {
+                                        if (typeof hls.startLoad === 'function') hls.startLoad();
+                                        return;
+                                    } catch (_) {}
+                                }
+                                if (isCrypto) fail(decryptMsg);
+                                else if (isFragParse) fail(parseMsg);
+                                else fail('播放失败：' + (details || (isNet ? '视频流加载失败' : (data.reason || '视频流加载失败'))) + '，可点击右上角「PotPlayer播放」或下载到本地');
                             });
                         }
-                        hls.loadSource(target);
-                        hls.attachMedia(video);
                         if (HlsLib.Events && HlsLib.Events.MANIFEST_PARSED) {
                             hls.on(HlsLib.Events.MANIFEST_PARSED, () => {
+                                state.parseFails = 0;
+                                clearRetry();
                                 this.playVideoWithAudioFallback(video);
                             });
                         }
+                        if (HlsLib.Events && HlsLib.Events.FRAG_LOADED) {
+                            hls.on(HlsLib.Events.FRAG_LOADED, () => { clearRetry(); });
+                        }
+                        if (HlsLib.Events && HlsLib.Events.FRAG_PARSED) {
+                            hls.on(HlsLib.Events.FRAG_PARSED, () => { state.parseFails = 0; clearRetry(); });
+                        }
+                        hls.loadSource(target);
+                        hls.attachMedia(video);
                         return;
                     } catch (_) {
                         try { if (this.playerHls) this.playerHls.destroy(); } catch (_) {}
@@ -10656,7 +10963,7 @@
                         if (typeof player.on === 'function') {
                             player.on(errEvent, () => {
                                 try { if (this.playerMpegts === player) { player.destroy(); this.playerMpegts = null; } } catch (_) {}
-                                this.showPlayerMessage('播放失败：浏览器无法解码该视频，可点击右上角「新标签打开」或下载到本地');
+                                this.showPlayerMessage('播放失败：浏览器无法解码该视频，可点击右上角「PotPlayer播放」或下载到本地');
                             });
                         }
                         if (typeof player.attachMediaElement === 'function') player.attachMediaElement(video);
@@ -10672,7 +10979,7 @@
             }
             if (!alive()) return;
             video.src = target;
-            video.onerror = () => this.showPlayerMessage('浏览器无法直接播放该链接，可点击右上角「新标签打开」或下载到本地');
+            video.onerror = () => this.showPlayerMessage('浏览器无法直接播放该链接，可点击右上角「PotPlayer播放」或下载到本地');
             this.playVideoWithAudioFallback(video);
         }
 
@@ -10705,7 +11012,8 @@
                 manualCandidates: [],
                 accounts: [],
                 selected: null,
-                searchSeq: 0
+                searchSeq: 0,
+                matchCtrl: null
             };
             const p = this.pushState;
             const q = sel => this.pushModal.querySelector(sel);
@@ -11005,13 +11313,22 @@
         // 没命中再退回作者名片段模糊匹配（同样在固定范围内）；实时发现兜底也只查固定范围内的账号/目录。
         async searchAuthorFolders(author, opts) {
             const name = String(author || '').trim();
-            const out = { items: [], queries: [], errors: [], live: 0 };
+            const out = { items: [], queries: [], errors: [], live: 0, aborted: false };
             if (!name) return out;
             const opt = opts || {};
+            const ctrl = opt.ctrl || null;
+            if (ctrl && ctrl.aborted) { out.aborted = true; return out; }
             const keywords = Utils.authorMatchKeywords(name);
             const primary = keywords.slice();
             const fragments = opt.fuzzy === false ? [] : Utils.authorSearchFragments(keywords[0] || name)
                 .filter(x => !primary.includes(x));
+            // v0.15：主关键词 + 模糊片段合并成一次请求（后端最多取前 8 个前缀），
+            // 不再串行两次请求、也不在失败后自动重试，作者匹配一次往返就能出结果。
+            const allKeywords = [];
+            [...primary, ...fragments].forEach(x => {
+                const s = String(x || '').trim();
+                if (s && !allKeywords.includes(s) && allKeywords.length < 8) allKeywords.push(s);
+            });
             const byKey = new Map();
             const collect = (res) => {
                 if (!res || !Array.isArray(res.items) || !res.items.length) return false;
@@ -11035,20 +11352,24 @@
                 });
                 return hit;
             };
-            const tryQuery = async (list, options) => {
-                if (!list.length) return false;
-                out.queries.push(...list);
-                let res = null;
-                try { res = await Backend.matchFolders(list, 0, options || {}); } catch (_) { res = null; }
-                return collect(res);
-            };
-            if (!(await tryQuery(primary))) await tryQuery(fragments);
+            if (allKeywords.length) {
+                out.queries.push(...allKeywords);
+                try {
+                    const res = await Backend.matchFolders(allKeywords, 0, { ctrl, timeout: Math.max(1000, Number(opt.timeout) || 8000) });
+                    if (ctrl && ctrl.aborted) { out.aborted = true; return out; }
+                    collect(res);
+                } catch (err) {
+                    if (Backend.isAbortError(err) || (ctrl && ctrl.aborted)) { out.aborted = true; return out; }
+                }
+            }
             // 实时发现兜底（仅固定搜索范围内的账号/固定本地目录）：
             // 后端索引和 match-folders 都没命中时，按同一固定范围补查演员目录接口、范围内网盘账号实时搜索
             // 以及固定本地目录逐级遍历；不会遍历范围外账号或本地根目录。
             if (!byKey.size && opt.live !== false) {
+                if (ctrl && ctrl.aborted) { out.aborted = true; return out; }
                 let live = [];
-                try { live = await this.discoverAuthorFoldersLive(name, opt); } catch (_) { live = []; }
+                try { live = await this.discoverAuthorFoldersLive(name, Object.assign({}, opt, { ctrl })); } catch (_) { live = []; }
+                if (ctrl && ctrl.aborted) { out.aborted = true; return out; }
                 out.live = live.length;
                 collect({ items: live });
             }
@@ -11067,8 +11388,13 @@
             const out = [];
             if (!name || !Utils.actorNameHit) return out;
             const b = budget || {};
+            const ctrl = b.ctrl || null;
+            const aborted = () => !!(ctrl && ctrl.aborted);
             const maxDepth = b.depth != null ? b.depth : 4;
-            let maxCalls = b.calls != null ? b.calls : 70;
+            let maxCalls = b.calls != null ? b.calls : 36;
+            // v0.15：整个本地遍历带总时限（默认 6 秒），单次列目录 5 秒超时，可被取消令牌中止，
+            // 不再出现 70 次 × 15 秒把推送弹窗卡住一两分钟。
+            const deadline = Date.now() + Math.max(1000, Number(b.budgetMs) || 6000);
             let calls = 0;
             const starts = [];
             const addStart = (v) => {
@@ -11085,20 +11411,21 @@
             }
             if (!starts.length) return out;
             // 固定目录数量有限，每个目录单独控制预算，避免某个深层目录把预算吃光。
-            if (starts.length > 1) maxCalls = Math.max(maxCalls, Math.min(120, maxCalls + (starts.length - 1) * 10));
+            if (starts.length > 1) maxCalls = Math.max(maxCalls, Math.min(70, maxCalls + (starts.length - 1) * 8));
             const visited = new Set();
             let queue = starts.map(p => ({ path: p, depth: 0 }));
-            while (queue.length && calls < maxCalls && !out.length) {
-                const batch = queue.splice(0, 4);
+            while (queue.length && calls < maxCalls && !out.length && !aborted() && Date.now() < deadline) {
+                const batch = queue.splice(0, 3);
                 const results = await Promise.all(batch.map(async node => {
-                    if (visited.has(node.path) || calls >= maxCalls) return null;
+                    if (visited.has(node.path) || calls >= maxCalls || aborted() || Date.now() >= deadline) return null;
                     visited.add(node.path);
                     calls += 1;
                     try {
-                        const r = await Backend.listDirs(-2, node.path, node.path);
+                        const r = await Backend.listDirs(-2, node.path, node.path, ctrl, 5000);
                         return { node, items: r && Array.isArray(r.items) ? r.items : [], failed: false };
                     } catch (_) { return { node, items: [], failed: true }; }
                 }));
+                if (aborted()) break;
                 const next = [];
                 results.forEach(res => {
                     if (!res || res.failed) return;
@@ -11139,9 +11466,24 @@
             const out = [];
             if (!name) return out;
             const opt = opts || {};
+            const ctrl = opt.ctrl || null;
+            const aborted = () => !!(ctrl && ctrl.aborted);
+            if (aborted()) return out;
             let scope = { mode: 'global' };
             try { scope = (await MediaMatcher.getMatchScope(false)) || scope; } catch (_) { scope = { mode: 'global' }; }
+            if (aborted()) return out;
             const scopeMode = scope && scope.mode ? scope.mode : 'global';
+            // v0.15：实时发现的短缓存（60 秒，按 作者名 + 固定搜索范围签名 隔离）：重复打开推送弹窗 /
+            // 反复切换同一个作者关键词时不重复打后端接口；点「刷新匹配」或传 refresh 时清空重查。
+            if (!this._liveAuthorCache) this._liveAuthorCache = new Map();
+            if (opt.refresh) { try { this._liveAuthorCache.clear(); } catch (_) {} }
+            let scopeSig = scopeMode;
+            try { scopeSig = MediaMatcher.scopeSignature(scope) || scopeMode; } catch (_) { scopeSig = scopeMode; }
+            const cacheKey = name + '|' + scopeSig;
+            const cachedLive = this._liveAuthorCache.get(cacheKey);
+            if (!opt.refresh && cachedLive && Date.now() - Number(cachedLive.ts || 0) < 60000) {
+                return cachedLive.items.map(x => Object.assign({}, x));
+            }
             const seen = new Set();
             const push = (raw, fallbackName) => {
                 if (!raw) return;
@@ -11175,51 +11517,75 @@
                     _author_rank: this.authorFolderRank({ name: base || nm, path, score: Number(raw.score) || 0 }, name)
                 });
             };
-            let accounts = [];
-            try { accounts = (await Backend.listStorageAccounts(false)) || []; } catch (_) { accounts = []; }
-            // 1) 后端演员目录接口
-            try {
-                const r = await Backend.call('POST', '/api/actor/dirs', { names: [name], refresh: !!opt.refresh }, true, 20000);
-                const cands = r && Array.isArray(r.candidates) ? r.candidates : [];
-                cands.forEach(c => push({
-                    account_id: c.account_id, account_label: c.account_label, path: c.path, name: c.name, from_actor: true, native: Number(c.account_id) === -1
-                }, '网盘'));
-                if (!cands.length && r && r.map && Array.isArray(r.map[name])) {
-                    r.map[name].forEach(p => push({ account_id: -1, account_label: '115 网盘', path: p, name: String(p).split('/').pop(), from_actor: true, native: true }));
-                }
-            } catch (_) {}
-            // 2) 固定范围内的网盘引擎账号实时搜索（关键词=作者名，后端会做演员目录实时发现）；
-            //    115 直连(-1) 不属于后端下载器固定范围（范围只接受本地 -2 与网盘引擎 >0），仅全局模式搜索。
-            for (const acc of accounts) {
-                if (out.length >= 12) break;
-                const aid = Number(acc && acc.id);
-                if (aid === -1) {
-                    if (scopeMode !== 'global') continue;
-                } else if (aid > 0) {
-                    if (!MediaMatcher.scopeAllowsEngineAccount(scope, aid)) continue;
-                } else {
-                    continue;
-                }
+            // v0.15：按固定范围把「演员目录 / 网盘引擎搜索 / 本地固定目录遍历」三路并行（各自限时、可取消），
+            // 不再串行等待 listStorageAccounts + /api/actor/dirs + 逐个网盘搜索 + 本地逐级遍历。
+            // 固定范围只有本地目录时，/api/actor/dirs 与网盘引擎搜索都不相关，直接跳过，不再白白等慢接口。
+            const scopeEntries = [].concat(Array.isArray(scope.pools) ? scope.pools : [], Array.isArray(scope.volumes) ? scope.volumes : []);
+            const scopeHasActor = scopeMode === 'global' || scopeEntries.some(en => { const a = Number(en && en.account_id); return a === 0 || a === -1; });
+            // 1) 后端演员目录接口（只在固定范围可能接收 actor 候选时调用，限时 8 秒）
+            const actorTask = (async () => {
+                if (!scopeHasActor) return;
                 try {
-                    const r = await Backend.call('POST', '/api/litepan/search', { keyword: name, account_id: aid, global: false }, true, aid === -1 ? 25000 : 18000);
-                    const items = r && Array.isArray(r.items) ? r.items : [];
-                    items.forEach(it => {
-                        if (!it || !it.is_dir) return;
-                        push({
-                            account_id: it.account_id != null ? Number(it.account_id) : aid,
-                            account_label: it.account_label || acc.name,
-                            path: it.path, name: it.name, id: it.id, native: aid === -1
-                        }, acc.name);
-                    });
+                    const r = await Backend.call('POST', '/api/actor/dirs', { names: [name], refresh: !!opt.refresh }, true, 8000, ctrl);
+                    if (aborted()) return;
+                    const cands = r && Array.isArray(r.candidates) ? r.candidates : [];
+                    cands.forEach(c => push({
+                        account_id: c.account_id, account_label: c.account_label, path: c.path, name: c.name, from_actor: true, native: Number(c.account_id) === -1
+                    }, '网盘'));
+                    if (!cands.length && r && r.map && Array.isArray(r.map[name])) {
+                        r.map[name].forEach(p => push({ account_id: -1, account_label: '115 网盘', path: p, name: String(p).split('/').pop(), from_actor: true, native: true }));
+                    }
                 } catch (_) {}
-            }
-            // 3) 本地硬盘：只在固定搜索范围包含本地硬盘/本地固定目录时，从范围内目录逐级列目录。
-            if (out.length < 12 && accounts.some(a => Number(a && a.id) === -2) && MediaMatcher.scopeNeedsLocalArk(scope)) {
+            })();
+            // 2) 固定范围内的网盘引擎账号实时搜索（并行，限时 9 秒；全局模式的 115 直连限时 12 秒）：
+            //    115 直连(-1) 不属于后端下载器固定范围（范围只接受本地 -2 与网盘引擎 >0），仅全局模式搜索。
+            const cloudTask = (async () => {
+                if (scopeMode !== 'global' && !MediaMatcher.scopeNeedsEngineArk(scope)) return;
+                let accounts = [];
+                try { accounts = (await Backend.listStorageAccounts(false)) || []; } catch (_) { accounts = []; }
+                if (aborted()) return;
+                const targets = [];
+                accounts.forEach(acc => {
+                    const aid = Number(acc && acc.id);
+                    if (aid === -1) {
+                        if (scopeMode === 'global') targets.push({ aid, acc });
+                    } else if (aid > 0) {
+                        if (MediaMatcher.scopeAllowsEngineAccount(scope, aid)) targets.push({ aid, acc });
+                    }
+                });
+                await Promise.all(targets.map(async ({ aid, acc }) => {
+                    if (aborted()) return;
+                    try {
+                        const r = await Backend.call('POST', '/api/litepan/search', { keyword: name, account_id: aid, global: false }, true, aid === -1 ? 12000 : 9000, ctrl);
+                        if (aborted()) return;
+                        const items = r && Array.isArray(r.items) ? r.items : [];
+                        items.forEach(it => {
+                            if (!it || !it.is_dir) return;
+                            push({
+                                account_id: it.account_id != null ? Number(it.account_id) : aid,
+                                account_label: it.account_label || acc.name,
+                                path: it.path, name: it.name, id: it.id, native: aid === -1
+                            }, acc.name);
+                        });
+                    } catch (_) {}
+                }));
+            })();
+            // 3) 本地硬盘：只在固定搜索范围包含本地硬盘/本地固定目录时，从范围内目录逐级列目录（总预算 6 秒）。
+            //    不再依赖 listStorageAccounts 返回 -2：范围需要本地时直接走本地列表接口，接口不可用时自然返回空。
+            const localTask = (async () => {
+                if (!MediaMatcher.scopeNeedsLocalArk(scope)) return;
                 try {
-                    const local = await this.discoverLocalAuthorFoldersLive(name, scope, { calls: 70, depth: 4 });
+                    const local = await this.discoverLocalAuthorFoldersLive(name, scope, { calls: 36, depth: 4, ctrl, budgetMs: 6000 });
                     local.forEach(x => push(x, '本地硬盘'));
                 } catch (_) {}
-            }
+            })();
+            await Promise.all([actorTask, cloudTask, localTask]);
+            if (aborted()) return out;
+            if (out.length > 12) out.length = 12;
+            try {
+                this._liveAuthorCache.set(cacheKey, { ts: Date.now(), items: out.slice() });
+                if (this._liveAuthorCache.size > 40) this._liveAuthorCache.delete(this._liveAuthorCache.keys().next().value);
+            } catch (_) {}
             return out;
         }
 
@@ -11292,6 +11658,8 @@
                 box.textContent = '未选择文件夹，将推送到后端默认保存位置';
                 btn.textContent = '使用默认目录推送';
             }
+            // 推送进行中（「推送中…」）时不要重置按钮状态，避免后台匹配回调把按钮恢复成可点击导致重复推送。
+            if (btn.dataset.busy === '1') return;
             btn.disabled = false;
             btn.dataset.busy = '';
         }
@@ -11301,6 +11669,11 @@
             if (!p) return;
             opts = opts || {};
             const seq = ++p.searchSeq;
+            // v0.15：新一轮匹配开始前中止上一轮仍在途的匹配请求，避免旧请求占着连接、旧结果回写。
+            if (p.matchCtrl) { try { p.matchCtrl.abort(); } catch (_) {} }
+            p.matchCtrl = Backend.createCancelToken();
+            const ctrl = p.matchCtrl;
+            const stale = () => seq !== p.searchSeq || this.pushState !== p || ctrl.aborted;
             const q = sel => this.pushModal.querySelector(sel);
             const matchEl = q('#m3u8-push-match');
             const hintEl = q('#m3u8-push-match-hint');
@@ -11337,18 +11710,47 @@
                     const pref = opts.auto ? list[0] : (list[0] || p.author);
                     matchEl.textContent = '正在按作者名「' + pref + '」匹配后端作者文件夹…';
                     // 作者名优先（含与后端一致的模糊匹配），不按标题前缀兜底自动选择；点击标题关键词候选时才按标题前缀检索。
-                    const found = await this.searchAuthorFolders(pref);
-                    if (seq !== p.searchSeq) return;
-                    items = (found.items || []).map(it => Object.assign({}, it, { matched_prefix: pref, author_match: true }));
+                    // v0.15：先用一次合并关键词的 match-folders 快速出结果（一次往返）；没命中才按固定范围在后台补充查找。
+                    // 补充查找期间用户随时可以点「使用默认目录推送」，点击会立即中止匹配并提交推送。
+                    const found = await this.searchAuthorFolders(pref, { live: false, ctrl, timeout: 10000 });
+                    if (stale()) return;
+                    let got = (found.items || []).slice();
+                    matchErrors = Array.isArray(found.errors) ? found.errors.slice() : [];
+                    if (!got.length) {
+                        matchEl.textContent = '固定范围索引未命中，正在固定搜索范围目录内补充查找作者「' + pref + '」…';
+                        hintEl.textContent = '后台补充查找进行中，可直接点「使用默认目录推送」立即推送';
+                        let live = [];
+                        try { live = await this.discoverAuthorFoldersLive(pref, { ctrl, refresh: !!opts.refresh }); } catch (_) { live = []; }
+                        if (stale()) return;
+                        const seenLive = new Set();
+                        live.forEach(it => {
+                            if (!this.folderMatchesAuthor(it, pref)) return;
+                            const t = this.normalizePushTarget(it);
+                            if (!t) return;
+                            const key = t.account_id + '|' + (t.path || '').toLowerCase();
+                            if (seenLive.has(key)) return;
+                            seenLive.add(key);
+                            const copy = Object.assign({}, it);
+                            copy.matched_prefix = pref;
+                            copy.author_match = true;
+                            copy._author_rank = this.authorFolderRank(it, pref);
+                            got.push(copy);
+                        });
+                        got.sort((a, b) =>
+                            (Number(b._author_rank) || 0) - (Number(a._author_rank) || 0)
+                            || (Number(b.score) || 0) - (Number(a.score) || 0)
+                            || String(a.path || '').length - String(b.path || '').length
+                            || String(a.path || '').localeCompare(String(b.path || '')));
+                    }
+                    items = got.map(it => Object.assign({}, it, { matched_prefix: pref, author_match: true }));
                     foundPrefix = (p.prefixKinds && p.prefixKinds[pref] === 'author') ? pref : '';
                     if (foundPrefix) p.activePrefix = foundPrefix;
-                    matchErrors = Array.isArray(found.errors) ? found.errors.slice() : [];
                 } else {
                     matchEl.textContent = opts.auto ? '正在按作品标题前缀自动匹配后端文件夹…' : ('正在按标题关键词「' + p.activePrefix + '」匹配后端文件夹…');
                     // 一次请求把所有标题前缀发给后端（不再逐个前缀串行请求），有结果就取匹配到的前缀。
                     // v0.14：严格使用后端固定搜索范围（不再带 ignore_scope 全局回退）。
-                    const res = await Backend.matchFolders(list);
-                    if (seq !== p.searchSeq) return;
+                    const res = await Backend.matchFolders(list, 0, { ctrl, timeout: 10000 });
+                    if (stale()) return;
                     if (Array.isArray(res.errors) && res.errors.length) matchErrors = res.errors;
                     const got = Array.isArray(res.items) ? res.items : [];
                     if (got.length) {
@@ -11356,10 +11758,11 @@
                         const mp = String((got[0] && got[0].matched_prefix) || '').trim();
                         foundPrefix = (mp && list.includes(mp)) ? mp : list[0];
                     }
-                    if (seq !== p.searchSeq) return;
+                    if (stale()) return;
                     if (foundPrefix) p.activePrefix = foundPrefix;
                     else if (!p.activePrefix && p.prefixes.length) p.activePrefix = p.prefixes[0];
                 }
+                if (stale()) return;
                 p.candidates = items;
                 if (items.length) p.selected = this.normalizePushTarget(items[0]);
                 this.renderPushPrefixes();
@@ -11385,10 +11788,10 @@
                 }
                 this.renderPushTargetBox();
             } catch (err) {
-                if (seq !== p.searchSeq) return;
+                if (stale() || Backend.isAbortError(err)) return;
                 matchEl.className = 'm3u8-push-match warn';
                 matchEl.textContent = '匹配文件夹失败：' + (err.message || err);
-                hintEl.textContent = '可点「刷新匹配」重试，或手动选择文件夹';
+                hintEl.textContent = '可点「刷新匹配」重试，或手动选择文件夹（也可直接点「使用默认目录推送」立即推送）';
                 this.renderPushTargetBox();
             }
         }
@@ -11498,6 +11901,14 @@
             btn.disabled = true;
             const oldText = btn.textContent;
             btn.textContent = '推送中…';
+            // v0.15：提交推送立即中止后台还在跑的文件夹匹配并作废这一轮匹配结果，
+            // 释放浏览器同源连接，POST 任务不再排在慢匹配请求后面等一两分钟。
+            p.searchSeq = (p.searchSeq || 0) + 1;
+            if (p.matchCtrl) { try { p.matchCtrl.abort(); } catch (_) {} p.matchCtrl = null; }
+            const matchEl = this.pushModal.querySelector('#m3u8-push-match');
+            const hintEl = this.pushModal.querySelector('#m3u8-push-match-hint');
+            if (matchEl) { matchEl.className = 'm3u8-push-match'; matchEl.textContent = '已开始推送，后台匹配已停止'; }
+            if (hintEl) hintEl.textContent = '正在把任务提交到后端…';
             try {
                 const resolution = Utils.normalizeResolutionLabel(p.resolution || this.getKnownResolution(p.url) || Utils.guessResolutionFromText((p.title || '') + ' ' + (p.url || '')) || '');
                 const res = await Backend.pushVideo(p.url, p.title, p.selected, resolution);
@@ -11510,10 +11921,13 @@
                 this.closePushModal();
                 if (p.selected) this.updateVideosList();
             } catch (err) {
+                if (this.pushState !== p) return;
                 this.showToast('推送失败：' + (err.message || err), 3500);
                 btn.disabled = false;
                 btn.dataset.busy = '';
                 btn.textContent = oldText;
+                if (matchEl) { matchEl.className = 'm3u8-push-match warn'; matchEl.textContent = '匹配已停止；可点「刷新匹配」重新匹配，或直接再次推送'; }
+                if (hintEl) hintEl.textContent = '可直接再次点击推送，不必等待文件夹匹配';
             }
         }
 
@@ -15287,7 +15701,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.14 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端固定搜索范围锁定：目录搜索仅查固定目录，不做跨范围回退）');
+        console.log('ARK视频下载器 v0.15 已启动（推送立即提交并中止后台匹配、作者文件夹匹配单次请求+限时实时发现、悬浮窗自定义控制条位于视频下方、PotPlayer播放按钮、hls.js 1.7.5 与坏流诊断）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
