@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.13
-// @description  v0.13 全面提速 Emby 与 Ark 匹配：Emby 检索词按精确度排序并并发分批查询、命中即停，不再逐个串行等待；Ark 索引关键词并发查询、本地盘/115 实时搜索不再阻塞已命中的索引结果，网盘引擎与 115 直连兜底并行执行并限制耗时；保留 v0.12 的全部匹配修复与悬浮播放器音量设置
+// @version      0.14
+// @description  v0.14 修复匹配未按后端固定搜索范围执行的问题：Emby/Ark 标题匹配严格限定在后端「M3U8 推送下载」固定搜索目录（本地搜索逐目录传 scope:"dir"+path，只查固定目录）；移除 v0.12/v0.13 的跨范围全局回退、本地根目录全盘遍历与固定范围下的 115 直连兜底；推送/订阅作者文件夹匹配只用后端 match-folders 固定范围结果；匹配缓存按范围隔离并补充诊断提示，恢复 v0.7 的范围规则并保留 v0.13 的并发提速与音量设置
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -820,26 +820,9 @@
             } catch (_) {}
             return data;
         },
-        // v0.12：后端 /api/downloader/match-folders 会严格按已保存的「匹配范围」（卷搜索）过滤。
-        // 固定范围目录里没有命中（目录被移动、位于网络盘被后端跳过递归扫描、作者文件夹在别的账号等）时
-        // 结果会一直是空。这里在固定范围没命中时自动忽略范围做一次全局匹配，再返回全局结果。
-        async matchFoldersAuto(prefixes, accountId, options) {
-            const opt = options || {};
-            let res = null;
-            try { res = await this.matchFolders(prefixes, accountId, opt); } catch (e) { res = null; }
-            const items = res && Array.isArray(res.items) ? res.items : [];
-            if (items.length || opt.ignoreScope) return res || { items: [], errors: [] };
-            let global = null;
-            try { global = await this.matchFolders(prefixes, accountId, Object.assign({}, opt, { ignoreScope: true })); } catch (_) { global = null; }
-            const gItems = global && Array.isArray(global.items) ? global.items : [];
-            const errors = [];
-            ((res && Array.isArray(res.errors) ? res.errors : [])).concat(global && Array.isArray(global.errors) ? global.errors : []).forEach(x => {
-                const s = String(x || '').trim();
-                if (s && errors.indexOf(s) < 0) errors.push(s);
-            });
-            if (gItems.length) return { items: gItems, errors, global_fallback: true };
-            return { items: [], errors };
-        },
+        // v0.14：严格遵循后端「M3U8 推送下载 → 自动文件夹匹配」的固定搜索范围（downloader_match_scope）。
+        // 自动匹配只调用 /api/downloader/match-folders，由后端按固定范围过滤；不再带 ignore_scope 做全局回退，
+        // 也不会再出现固定范围外（全局）的候选文件夹。只有手动搜索文件夹时才显式传 ignoreScope。
         async listDirs(accountId, parentId, path) {
             return this.call('POST', '/api/litepan/list', {
                 account_id: Number(accountId) || 0,
@@ -1220,28 +1203,50 @@
             }
             return '全局搜索（跨全部存储池与目录）';
         },
+        _readPersistedScope() {
+            try {
+                const rec = GM_getValue('m3u8_match_scope_cache', null);
+                if (rec && rec.scope && typeof rec.scope === 'object') return rec.scope;
+                if (rec && typeof rec === 'object' && (rec.mode || rec.volumes || rec.pools)) return rec;
+            } catch (_) {}
+            return null;
+        },
+        _persistScope(raw) {
+            try { GM_setValue('m3u8_match_scope_cache', { ts: Date.now(), scope: raw }); } catch (_) {}
+        },
         async getMatchScope(force) {
             const now = Date.now();
             if (!force && this.scope && now - this.scopeTs < this.SCOPE_TTL) return this.scope;
             if (this.scopePending) return this.scopePending;
             const task = (async () => {
                 let raw = null;
+                let fetched = false;
                 try {
                     if (Backend.isConfigured()) {
                         const d = await Backend.call('GET', '/api/downloader/settings');
-                        raw = d && d.match_scope;
+                        if (d && d.match_scope && typeof d.match_scope === 'object') {
+                            raw = d.match_scope;
+                            fetched = true;
+                        }
                     }
                 } catch (_) {}
                 if (!raw && this.scope) {
                     this.scopeTs = Date.now();
                     return this.scope;
                 }
+                // v0.14：后端设置读取失败时优先沿用上次成功读取并持久化的固定搜索范围，
+                // 避免启动瞬间一次网络抖动把匹配范围退化成「全局搜索」。
+                if (!raw) raw = this._readPersistedScope();
                 const scope = this.normalizeScope(raw || { mode: 'global' });
                 const sig = this.scopeSignature(scope);
                 if (this.scopeSig !== sig) {
                     this.cache.clear();
                     this.scopeSig = sig;
+                    // 范围变化后旧范围内的本地搜索结果/后端文件夹匹配缓存都不能复用。
+                    try { Backend.clearMatchCache(); } catch (_) {}
+                    try { this._clearLocalSearchCache(); } catch (_) {}
                 }
+                if (fetched) this._persistScope(raw);
                 this.scope = scope;
                 this.scopeTs = Date.now();
                 return scope;
@@ -1661,15 +1666,12 @@
                 const auth = await this.embyEnsureAuth(cfg, base);
                 const terms = this.embySearchTerms(title);
                 const found = new Map();
-                const allItems = [];
-                const seenAll = new Set();
                 let lastErr = null;
                 let anyOk = false;
+                // v0.14：严格按后端固定搜索范围过滤 Emby 候选；范围外的命中一律丢弃，不做跨范围兜底。
                 const absorb = (items, sc) => {
                     (items || []).forEach(m => {
                         if (!m || !m.id) return;
-                        const k = String(m.id);
-                        if (!seenAll.has(k)) { seenAll.add(k); allItems.push(m); }
                         if (!this.scopeAllowsEmbyItem(sc, m)) return;
                         const baseName = m.path ? String(m.path).split(/[\\/]/).pop() || '' : '';
                         const score = Math.max(
@@ -1707,10 +1709,8 @@
                 if (!wave1.hit && wave1.ok && terms.length > 2) {
                     await runWave(terms.slice(2, 5));
                 }
-                // 固定检索范围可能不包含候选所在的 Emby 路径（按范围过滤后为空）：忽略范围再匹配已返回的候选。
-                if (!found.size && allItems.length && scope && scope.mode && scope.mode !== 'global') {
-                    absorb(allItems, { mode: 'global' });
-                }
+                // v0.14：不再接受固定搜索范围之外的候选（v0.12/v0.13 在范围未命中时会忽略范围重吸全部候选，
+                // 导致匹配结果显示范围外的文件，也绕过了后端固定搜索规则）。
                 if (!found.size && !anyOk && lastErr) throw lastErr;
                 const list = [...found.values()]
                     .sort((a, b) => b._score - a._score || String(a.name || '').localeCompare(String(b.name || '')))
@@ -1743,23 +1743,45 @@
                 });
             });
         },
-        async arkSearchApi(keyword, force) {
+        // v0.14：固定搜索范围只包含网盘引擎账号（account_id > 0）时，把唯一的引擎账号作为 account_id 传给后端索引搜索；
+        // 范围只含本地目录时根本不查云端索引。
+        scopeIndexAccount(scope) {
+            const s = scope || { mode: 'global' };
+            if (s.mode !== 'volume' && s.mode !== 'pool') return 0;
+            const arr = s.mode === 'volume' ? (s.volumes || []) : (s.pools || []);
+            const ids = [];
+            arr.forEach(v => {
+                const id = Number(v && v.account_id);
+                if (id > 0 && ids.indexOf(id) < 0) ids.push(id);
+            });
+            return ids.length === 1 ? ids[0] : 0;
+        },
+        scopeNeedsIndexArk(scope) {
+            const s = scope || { mode: 'global' };
+            if (s.mode === 'global') return true;
+            return this.scopeIndexAccount(s) > 0 || this.scopeNeedsEngineArk(s);
+        },
+        async arkSearchApi(keyword, force, scope) {
             if (!Backend.isConfigured()) throw new Error('请先在「后端连接」配置并登录 Ark-push');
             const key = String(keyword || '').trim().toLowerCase();
+            const aid = this.scopeIndexAccount(scope);
+            const memoKey = (aid ? aid + '|' : '') + key;
             // v0.13：/api/ark/search 只查后端内存文件索引，相同关键词短时间缓存并合并并发请求，
             // 同一页多张卡片共享作者词查询时只打后端一次。
             if (!force) {
-                const rec = this._arkIndexMemo && this._arkIndexMemo.get(key);
+                const rec = this._arkIndexMemo && this._arkIndexMemo.get(memoKey);
                 if (rec && Date.now() - Number(rec.ts || 0) < (this.ARK_INDEX_TTL || 15000)) return rec.value;
             }
             if (!this._arkIndexPending) this._arkIndexPending = new Map();
-            const pendingKey = key + (force ? '#force' : '');
+            const pendingKey = memoKey + (force ? '#force' : '');
             if (this._arkIndexPending.has(pendingKey)) return this._arkIndexPending.get(pendingKey);
-            const task = Backend.call('POST', '/api/ark/search', { keyword: String(keyword || ''), fresh: !!force }, true, 30000)
+            const payload = { keyword: String(keyword || ''), fresh: !!force };
+            if (aid > 0) payload.account_id = aid;
+            const task = Backend.call('POST', '/api/ark/search', payload, true, 30000)
                 .then(r => {
                     if (!this._arkIndexMemo) this._arkIndexMemo = new Map();
                     if (this._arkIndexMemo.size > 200) this._arkIndexMemo.clear();
-                    this._arkIndexMemo.set(key, { ts: Date.now(), value: r });
+                    this._arkIndexMemo.set(memoKey, { ts: Date.now(), value: r });
                     return r;
                 });
             this._arkIndexPending.set(pendingKey, task);
@@ -1805,8 +1827,26 @@
             this._localSearchDiskCache = db;
             return db;
         },
-        _getCachedLocalSearch(keyword) {
-            const key = String(keyword || '').trim().toLowerCase();
+        // v0.14：本地搜索缓存键带上固定搜索范围里的本地目录签名，不同范围/目录集合的结果不会串用。
+        _localSearchScopeKey(scope) {
+            const s = scope || this.scope || { mode: 'global' };
+            if (s.mode === 'pool') {
+                const ids = (s.pools || []).map(p => Number(p.account_id)).sort((a, b) => a - b);
+                return 'pool:' + ids.join(',');
+            }
+            if (s.mode === 'volume') {
+                const vols = (s.volumes || []).filter(v => Number(v.account_id) === -2).map(v => this._normPath(v.path)).sort();
+                return 'volume:' + vols.join('|');
+            }
+            return 'global';
+        },
+        _localSearchCacheKey(keyword, scope) {
+            const kw = String(keyword || '').trim().toLowerCase();
+            if (!kw) return '';
+            return this._localSearchScopeKey(scope) + '|' + kw;
+        },
+        _getCachedLocalSearch(keyword, scope) {
+            const key = this._localSearchCacheKey(keyword, scope);
             if (!key) return null;
             const now = Date.now();
             const mem = this._localSearchMemo && this._localSearchMemo.get(key);
@@ -1820,8 +1860,8 @@
             }
             return null;
         },
-        _setCachedLocalSearch(keyword, items) {
-            const key = String(keyword || '').trim().toLowerCase();
+        _setCachedLocalSearch(keyword, items, scope) {
+            const key = this._localSearchCacheKey(keyword, scope);
             if (!key || !Array.isArray(items)) return;
             const slim = items.slice(0, 200).map(x => ({
                 id: x.id, name: x.name, path: x.path, size: Number(x.size) || 0,
@@ -1839,11 +1879,12 @@
                 GM_setValue('m3u8_ark_local_search_cache', db);
             } catch (_) {}
         },
-        arkLocalSearchApi(keyword, force) {
+        arkLocalSearchApi(keyword, force, scope) {
             const key = String(keyword || '').trim();
-            const cacheKey = key.toLowerCase();
+            const sc = scope || this.scope || { mode: 'global' };
+            const cacheKey = this._localSearchCacheKey(key, sc);
             if (!force) {
-                const cached = this._getCachedLocalSearch(key);
+                const cached = this._getCachedLocalSearch(key, sc);
                 if (cached) return Promise.resolve({ ok: true, items: cached, cached: true });
             }
             if (!this._localSearchPending) this._localSearchPending = new Map();
@@ -1852,7 +1893,7 @@
             const gen = this._localSearchGen || 0;
             const task = new Promise((resolve, reject) => {
                 if (!this._localSearchQueue) this._localSearchQueue = [];
-                this._localSearchQueue.push({ keyword: key, cacheKey, gen, resolve, reject });
+                this._localSearchQueue.push({ keyword: key, cacheKey, scope: sc, gen, resolve, reject });
                 this._drainLocalSearchQueue();
             });
             this._localSearchPending.set(pendingKey, task);
@@ -1867,11 +1908,71 @@
                 (async () => {
                     try {
                         if (!Backend.isConfigured()) throw new Error('请先在「后端连接」配置并登录 Ark-push');
-                        // 本地硬盘文件不在 /api/ark/search 的网盘缓存索引里，必须走存储管理的本地搜索接口。
-                        const r = await Backend.call('POST', '/api/litepan/search', { keyword: job.keyword, account_id: -2, global: false }, true, 30000);
-                        const items = r && Array.isArray(r.items) ? r.items : [];
-                        if ((this._localSearchGen || 0) === job.gen) this._setCachedLocalSearch(job.keyword, items);
-                        job.resolve(r);
+                        const sc = job.scope || { mode: 'global' };
+                        // v0.14：严格按照后端下载器固定匹配范围构造本地搜索请求。
+                        // 目录搜索（volume）：每个本地固定目录单独带 scope:"dir" + path 查询，后端只扫这个目录及其子目录，
+                        // 不再像 v0.12/v0.13 那样不带 scope/path 从本地根目录全盘递归（新版后端会给每次调用 10 秒扫描预算）。
+                        // 存储池（pool）/全局（global）：包含本地硬盘时搜索整个本地账号。
+                        const targets = [];
+                        const addTarget = (rawPath) => {
+                            if (sc.mode === 'volume') {
+                                // 保留原始大小写：后端本地目录在 Linux 容器内区分大小写。
+                                const p = String(rawPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+                                if (!targets.some(t => t.dir && t.path === p)) targets.push({ dir: !!p, path: p });
+                            } else if (!targets.length) {
+                                targets.push({ dir: false, path: '' });
+                            }
+                        };
+                        if (sc.mode === 'volume') {
+                            (sc.volumes || []).forEach(v => { if (Number(v.account_id) === -2) addTarget(v.path); });
+                        } else if (sc.mode === 'pool') {
+                            if ((sc.pools || []).some(p => Number(p.account_id) === -2)) addTarget('');
+                        } else {
+                            addTarget('');
+                        }
+                        if (!targets.length) {
+                            job.resolve({ ok: true, keyword: job.keyword, items: [], local: true });
+                            return;
+                        }
+                        const settled = await Promise.all(targets.map(async t => {
+                            const payload = { keyword: job.keyword, account_id: -2, global: false };
+                            if (t.dir) { payload.scope = 'dir'; payload.path = t.path; }
+                            try {
+                                const r = await Backend.call('POST', '/api/litepan/search', payload, true, 30000);
+                                return { ok: true, r, t };
+                            } catch (e) { return { ok: false, e, t }; }
+                        }));
+                        const items = [];
+                        const seen = new Set();
+                        const errors = [];
+                        let truncated = false;
+                        let firstErr = null;
+                        settled.forEach(s => {
+                            if (!s.ok) {
+                                if (!firstErr) firstErr = s.e;
+                                errors.push('搜索目录 ' + (s.t.path || '本地硬盘') + ' 失败：' + String((s.e && s.e.message) || s.e));
+                                return;
+                            }
+                            const r = s.r;
+                            if (r && r.truncated) truncated = true;
+                            (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
+                                const msg = String(x || '').trim();
+                                if (msg && errors.indexOf(msg) < 0) errors.push(msg);
+                            });
+                            (r && Array.isArray(r.items) ? r.items : []).forEach(it => {
+                                if (!it) return;
+                                const aid = Number(it.account_id) || -2;
+                                const p = String(it.path || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+                                const k = aid + '|' + (p || String(it.id == null ? '' : it.id));
+                                if (seen.has(k)) return;
+                                seen.add(k);
+                                items.push(it);
+                            });
+                        });
+                        if (!items.length && firstErr && settled.every(s => !s.ok)) throw firstErr;
+                        const out = { ok: true, keyword: job.keyword, items, local: true, truncated, errors };
+                        if ((this._localSearchGen || 0) === job.gen) this._setCachedLocalSearch(job.keyword, items, sc);
+                        job.resolve(out);
                     } catch (e) {
                         job.reject(e);
                     }
@@ -2034,7 +2135,6 @@
                 ts: Date.now(),
                 title: String(title || ''),
                 scope: this.scopeSummary(scope),
-                crossScope: false,
                 fatal: '',
                 result: null,
                 index: { ok: 0, empty: 0, building: false, source: '', errors: [] },
@@ -2090,10 +2190,16 @@
             } else if (nat.skipped) {
                 bits.push(nat.skipped);
             }
-            if (!calls && !natCalls && !eng.skipped && !nat.skipped) {
-                bits.push('检索范围内没有可实时搜索的网盘账号（仅查后端目录缓存）');
+            const loc = d.local || {};
+            const locOk = Number(loc.ok) || 0;
+            const locErrors = (Array.isArray(loc.errors) ? loc.errors : []).filter(Boolean);
+            if (locOk > 0) {
+                bits.push('已按固定搜索范围查询本地目录（' + locOk + ' 次）：' + (locErrors.length ? locErrors.slice(0, 2).join('；') : '没有标题匹配的文件'));
             }
-            if (d.crossScope) bits.push('固定匹配范围未命中，已跨范围查询');
+            const idxOk = Number(d.index && d.index.ok) || 0;
+            if (!calls && !natCalls && !idxOk && !locOk && !eng.skipped && !nat.skipped) {
+                bits.push('固定搜索范围内没有可查询的网盘账号或本地目录');
+            }
             if (d.scope) bits.push('检索范围：' + d.scope);
             return bits.join(' · ');
         },
@@ -2310,34 +2416,38 @@
                     const msg = String((e && e.message) || e || '');
                     if (msg && diag.local.errors.indexOf(msg) < 0) diag.local.errors.push(msg);
                 };
-                // 1) 索引检索：所有关键词并发查 /api/ark/search（v0.12 是串行逐个查），本地盘前缀搜索同时发出。
+                // 1) 索引检索：只查固定搜索范围内允许的索引来源（全局 / 范围内网盘引擎账号），
+                //    所有关键词并发查 /api/ark/search，本地固定目录搜索同时发出。
                 const absorbScope = makeAbsorb(scope);
                 const indexJobs = [];
-                terms.slice(0, 4).forEach(term => {
-                    indexJobs.push((async () => {
-                        try {
-                            const r = await this.arkSearchApi(term, !!force);
-                            diag.index.ok += 1;
-                            if (r && r.building) diag.index.building = true;
-                            if (r && r.source) diag.index.source = String(r.source);
-                            (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
-                                const msg = String(x || '');
-                                if (msg && diag.index.errors.indexOf(msg) < 0) diag.index.errors.push(msg);
-                            });
-                            const items = r && Array.isArray(r.items) ? r.items : [];
-                            if (!items.length) { diag.index.empty += 1; return; }
-                            items.forEach(x => absorbScope(x));
-                        } catch (e) {
-                            lastErr = e;
-                            pushIndexError(e);
-                        }
-                    })());
-                });
+                if (this.scopeNeedsIndexArk(scope)) {
+                    terms.slice(0, 4).forEach(term => {
+                        indexJobs.push((async () => {
+                            try {
+                                const r = await this.arkSearchApi(term, !!force, scope);
+                                diag.index.ok += 1;
+                                if (r && r.building) diag.index.building = true;
+                                if (r && r.source) diag.index.source = String(r.source);
+                                (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
+                                    const msg = String(x || '');
+                                    if (msg && diag.index.errors.indexOf(msg) < 0) diag.index.errors.push(msg);
+                                });
+                                const items = r && Array.isArray(r.items) ? r.items : [];
+                                if (!items.length) { diag.index.empty += 1; return; }
+                                items.forEach(x => absorbScope(x));
+                            } catch (e) {
+                                lastErr = e;
+                                pushIndexError(e);
+                            }
+                        })());
+                    });
+                }
                 // 本地盘按标题前缀查一次并缓存（同作者多个标题共享一次扫描结果），再在本地做相似匹配。
+                // v0.14：请求带固定搜索范围里的本地目录（scope:"dir"+path），只扫后端配置的目录。
                 if (this.scopeNeedsLocalArk(scope)) {
                     indexJobs.push((async () => {
                         try {
-                            const r = await this.arkLocalSearchApi(localKey || terms[0] || title, !!force);
+                            const r = await this.arkLocalSearchApi(localKey || terms[0] || title, !!force, scope);
                             diag.local.ok += 1;
                             (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
                                 const msg = String(x || '');
@@ -2364,40 +2474,19 @@
                             catch (e) { const m = String((e && e.message) || e); if (diag.engine.errors.indexOf(m) < 0) diag.engine.errors.push(m); }
                         })());
                     }
-                    // 115 直连账号(-1) 不在固定匹配范围（卷/池）的账号列表里：无论如何都用全局范围并发查询，
-                    // 命中后再判断是否落在固定范围内、未落在范围内则标记为跨范围命中。
-                    const nativeAbsorb = (!sc || !sc.mode || sc.mode === 'global') ? absorb : makeAbsorb({ mode: 'global' });
-                    jobs.push((async () => {
-                        try { await this._arkNativeLiveFallback(title, terms, { mode: 'global' }, force, found, diag, nativeAbsorb); }
-                        catch (e) { const m = String((e && e.message) || e); if (diag.native && diag.native.errors.indexOf(m) < 0) diag.native.errors.push(m); }
-                    })());
+                    // v0.14：115 直连账号(-1/0) 不在后端下载器固定匹配范围（目录/存储池只接受本地 -2 与网盘引擎 >0）里，
+                    // 固定范围下不再调用 native 实时搜索；只有全局搜索模式才使用 115 直连兜底。
+                    if (!sc || !sc.mode || sc.mode === 'global') {
+                        jobs.push((async () => {
+                            try { await this._arkNativeLiveFallback(title, terms, { mode: 'global' }, force, found, diag, absorb); }
+                            catch (e) { const m = String((e && e.message) || e); if (diag.native && diag.native.errors.indexOf(m) < 0) diag.native.errors.push(m); }
+                        })());
+                    }
                     await raceSettled(jobs);
                 };
                 if (!found.size) await liveFallback(scope, absorbScope);
-                // 固定检索范围（卷搜索）命中为空、但全局兜底找到了范围外的文件时，标记为跨范围命中。
-                if (found.size && scope && scope.mode !== 'global') {
-                    const anyInScope = [...found.values()].some(it => this.scopeAllowsArkItem(scope, it));
-                    if (!anyInScope) diag.crossScope = true;
-                }
-                if (!found.size && scope && scope.mode !== 'global') {
-                    // v0.12：固定匹配范围（卷搜索）只覆盖指定目录/账号，范围外已下载的视频会被全部过滤掉。
-                    // 固定范围没命中时，用全局范围复核已拿到的候选，并补查一次全局网盘引擎账号。
-                    const absorbGlobal = makeAbsorb({ mode: 'global' });
-                    pool.forEach(x => { this._absorbArkItem(found, { mode: 'global' }, title, x); });
-                    if (!found.size) {
-                        let needEngine = true;
-                        try {
-                            const allIds = await this.arkEngineAccountIds({ mode: 'global' }, false);
-                            const doneIds = (Array.isArray(diag.engine.accounts) ? diag.engine.accounts : []).map(Number);
-                            needEngine = allIds.some(id => doneIds.indexOf(Number(id)) < 0);
-                        } catch (_) { needEngine = true; }
-                        if (needEngine) {
-                            try { await this._arkEngineLiveFallback(title, terms, { mode: 'global' }, force, found, diag, absorbGlobal); }
-                            catch (e) { const m = String((e && e.message) || e); if (diag.engine.errors.indexOf(m) < 0) diag.engine.errors.push(m); }
-                        }
-                    }
-                    if (found.size) diag.crossScope = true;
-                }
+                // v0.14：删除固定范围未命中时的跨范围全局复核（v0.12/v0.13 会忽略固定范围重吸候选并全局搜索网盘账号，
+                // 导致匹配结果跑到后端固定目录之外，也让每次未命中都多打一轮全盘/整账号搜索）。
                 finished = true;
                 if (!found.size && lastErr) throw lastErr;
                 const list = [...found.values()]
@@ -3942,7 +4031,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.13</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.14</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4681,7 +4770,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.13 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.14 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -8255,13 +8344,11 @@
                 let found = [];
                 let foundPrefix = '';
                 let authorMatched = false;
-                let globalFallback = false;
                 let matchErrors = [];
                 if (authorName) {
                     const byAuthor = await this.searchAuthorFolders(authorName);
                     if (this.subState !== st || seq !== st.matchSeq) return;
                     if (byAuthor.errors && byAuthor.errors.length) matchErrors = byAuthor.errors.slice();
-                    if (byAuthor.globalFallback) globalFallback = true;
                     if (byAuthor.items && byAuthor.items.length) {
                         found = byAuthor.items.map(it => Object.assign({}, it, { matched_prefix: authorName, author_match: true }));
                         foundPrefix = authorName;
@@ -8286,9 +8373,8 @@
                     const restKws = flat(fallback.slice(1)).filter(k => !firstKws.includes(k));
                     const tryKws = async (kws) => {
                         if (!kws.length) return;
-                        const res = await Backend.matchFoldersAuto(kws);
+                        const res = await Backend.matchFolders(kws);
                         if (this.subState !== st || seq !== st.matchSeq) return;
-                        if (res && res.global_fallback) globalFallback = true;
                         ((res && Array.isArray(res.errors) ? res.errors : [])).forEach(x => {
                             const msg = String(x || '').trim();
                             if (msg && matchErrors.indexOf(msg) < 0) matchErrors.push(msg);
@@ -8326,8 +8412,7 @@
                         matchEl.className = 'm3u8-push-match ok';
                         matchEl.textContent = (authorMatched
                             ? '已按作者名「' + authorName + '」匹配 ' + found.length + ' 个作者文件夹，已自动勾选第一个作为保存位置：'
-                            : '已按「' + (foundPrefix || st.activePrefix) + '」匹配 ' + found.length + ' 个候选文件夹，请选择保存位置（不选则按规则自动匹配，匹配不到时使用默认文件夹）：')
-                            + (globalFallback ? '（固定匹配范围未命中，已跨范围匹配）' : '');
+                            : '已按「' + (foundPrefix || st.activePrefix) + '」匹配 ' + found.length + ' 个候选文件夹，请选择保存位置（不选则按规则自动匹配，匹配不到时使用默认文件夹）：');
                     } else {
                         matchEl.className = 'm3u8-push-match warn';
                         if (authorName) {
@@ -8376,7 +8461,7 @@
                     if (this.subState !== st || seq !== st.matchSeq) return;
                     items = (found.items || []).map(it => Object.assign({}, it, { matched_prefix: authorName || pref, author_match: true }));
                 } else {
-                    const res = await Backend.matchFoldersAuto([pref]);
+                    const res = await Backend.matchFolders([pref]);
                     if (this.subState !== st || seq !== st.matchSeq) return;
                     items = Array.isArray(res && res.items) ? res.items : [];
                 }
@@ -10916,11 +11001,11 @@
             return rank - Math.min(depth, 8) * 2;
         }
 
-        // 作者名优先检索：先只按作者名本身（1 个很短的关键词，命中即止，和 0.7 一样快），
-        // 没命中再退回作者名片段模糊匹配；最后用与后端一致的 actorNameHit 规则过滤，保证「善良小姨子」能命中「善良的小姨子」。
+        // 作者名优先检索：只走 /api/downloader/match-folders，由后端按固定搜索范围过滤（v0.14 起不再做全局回退）；
+        // 没命中再退回作者名片段模糊匹配（同样在固定范围内）；实时发现兜底也只查固定范围内的账号/目录。
         async searchAuthorFolders(author, opts) {
             const name = String(author || '').trim();
-            const out = { items: [], queries: [], errors: [], globalFallback: false, live: 0 };
+            const out = { items: [], queries: [], errors: [], live: 0 };
             if (!name) return out;
             const opt = opts || {};
             const keywords = Utils.authorMatchKeywords(name);
@@ -10930,7 +11015,6 @@
             const byKey = new Map();
             const collect = (res) => {
                 if (!res || !Array.isArray(res.items) || !res.items.length) return false;
-                if (res.global_fallback) out.globalFallback = true;
                 ((Array.isArray(res.errors) ? res.errors : [])).forEach(x => {
                     const s = String(x || '').trim();
                     if (s && out.errors.indexOf(s) < 0) out.errors.push(s);
@@ -10955,14 +11039,13 @@
                 if (!list.length) return false;
                 out.queries.push(...list);
                 let res = null;
-                try { res = await Backend.matchFoldersAuto(list, 0, options || {}); } catch (_) { res = null; }
+                try { res = await Backend.matchFolders(list, 0, options || {}); } catch (_) { res = null; }
                 return collect(res);
             };
-            // v0.12：matchFoldersAuto 在后端固定匹配范围（卷搜索）没命中时会自动全局再查一次；
-            // 作者名主词（含全局）都没命中，再试作者名模糊片段。
             if (!(await tryQuery(primary))) await tryQuery(fragments);
-            // 实时发现兜底：后端索引和固定/全局匹配都没命中时，直接通过演员目录接口、115 直连实时搜索
-            // 和本地目录逐级遍历找作者文件夹（后端对网络盘禁用了自动递归扫描，本地固定范围目录往往扫不到）。
+            // 实时发现兜底（仅固定搜索范围内的账号/固定本地目录）：
+            // 后端索引和 match-folders 都没命中时，按同一固定范围补查演员目录接口、范围内网盘账号实时搜索
+            // 以及固定本地目录逐级遍历；不会遍历范围外账号或本地根目录。
             if (!byKey.size && opt.live !== false) {
                 let live = [];
                 try { live = await this.discoverAuthorFoldersLive(name, opt); } catch (_) { live = []; }
@@ -10977,9 +11060,9 @@
             return out;
         }
 
-        // 从本地固定范围目录 / 本地根目录逐级遍历，找名字命中作者的文件夹。
-        // 后端在本地存储为 SMB/NFS 等网络盘时会跳过自动递归扫描（ALLOW_NETWORK_FS_SCAN），
-        // 但 /api/litepan/list（account_id=-2）逐个目录实时列目录始终可用，这里用有限预算的 BFS 补上。
+        // 只在后端固定搜索范围内逐级遍历找作者文件夹：
+        // 目录搜索只从范围里的本地固定目录开始；存储池只在整个本地硬盘被选中时从本地根开始；
+        // 全局搜索才从本地根开始。固定范围没有本地目录时直接返回空，绝不退回本地根目录全盘遍历。
         async discoverLocalAuthorFoldersLive(name, scope, budget) {
             const out = [];
             if (!name || !Utils.actorNameHit) return out;
@@ -10992,10 +11075,17 @@
                 const p = String(v || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
                 if (!starts.includes(p)) starts.push(p);
             };
-            if (scope && scope.mode === 'volume') {
-                (scope.volumes || []).forEach(v => { if (Number(v.account_id) === -2) addStart(v.path); });
+            const s = scope || { mode: 'global' };
+            if (s.mode === 'volume') {
+                (s.volumes || []).forEach(v => { if (Number(v.account_id) === -2) addStart(v.path); });
+            } else if (s.mode === 'pool') {
+                if ((s.pools || []).some(p => Number(p.account_id) === -2)) addStart('');
+            } else {
+                addStart('');
             }
-            if (!starts.length) addStart('');
+            if (!starts.length) return out;
+            // 固定目录数量有限，每个目录单独控制预算，避免某个深层目录把预算吃光。
+            if (starts.length > 1) maxCalls = Math.max(maxCalls, Math.min(120, maxCalls + (starts.length - 1) * 10));
             const visited = new Set();
             let queue = starts.map(p => ({ path: p, depth: 0 }));
             while (queue.length && calls < maxCalls && !out.length) {
@@ -11040,15 +11130,18 @@
             return out;
         }
 
-        // 实时作者文件夹发现（推送 / 订阅共用兜底）：
-        // 1) /api/actor/dirs：后端演员目录接口（按离线演员匹配范围，或 115 直连实时扫描演员桶）；
-        // 2) /api/litepan/search：115 直连(-1) 与网盘引擎账号(>0) 按作者名做实时搜索/演员目录发现；
-        // 3) 本地硬盘(-2)：/api/litepan/list 逐级列目录找作者文件夹（不受网络盘禁扫限制）。
+        // 实时作者文件夹发现（推送 / 订阅共用兜底，v0.14 严格限定在后端固定搜索范围内）：
+        // 1) /api/actor/dirs：后端演员目录接口，候选按下载器固定范围过滤；
+        // 2) /api/litepan/search：只查固定范围内的网盘引擎账号（>0）；115 直连(-1) 仅全局搜索模式可用；
+        // 3) 本地硬盘(-2)：只从固定范围里的本地目录逐级列目录（目录搜索不会退回本地根目录）。
         async discoverAuthorFoldersLive(author, opts) {
             const name = String(author || '').trim();
             const out = [];
             if (!name) return out;
             const opt = opts || {};
+            let scope = { mode: 'global' };
+            try { scope = (await MediaMatcher.getMatchScope(false)) || scope; } catch (_) { scope = { mode: 'global' }; }
+            const scopeMode = scope && scope.mode ? scope.mode : 'global';
             const seen = new Set();
             const push = (raw, fallbackName) => {
                 if (!raw) return;
@@ -11061,6 +11154,8 @@
                 if (aid === 0) return;
                 const path = String(raw.path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
                 if (!path) return;
+                // 固定搜索范围之外的作者目录/文件夹一律不接收。
+                if (!MediaMatcher.scopeAllowsArkItem(scope, { account_id: aid, path })) return;
                 const base = path.split('/').pop() || '';
                 const nm = String(raw.name || base || '');
                 if (!Utils.actorNameHit(nm, name) && !Utils.actorNameHit(base, name)) return;
@@ -11093,11 +11188,18 @@
                     r.map[name].forEach(p => push({ account_id: -1, account_label: '115 网盘', path: p, name: String(p).split('/').pop(), from_actor: true, native: true }));
                 }
             } catch (_) {}
-            // 2) 115 直连 / 网盘引擎账号实时搜索（关键词=作者名，后端会做演员目录实时发现）
+            // 2) 固定范围内的网盘引擎账号实时搜索（关键词=作者名，后端会做演员目录实时发现）；
+            //    115 直连(-1) 不属于后端下载器固定范围（范围只接受本地 -2 与网盘引擎 >0），仅全局模式搜索。
             for (const acc of accounts) {
                 if (out.length >= 12) break;
                 const aid = Number(acc && acc.id);
-                if (!(aid === -1 || aid > 0)) continue;
+                if (aid === -1) {
+                    if (scopeMode !== 'global') continue;
+                } else if (aid > 0) {
+                    if (!MediaMatcher.scopeAllowsEngineAccount(scope, aid)) continue;
+                } else {
+                    continue;
+                }
                 try {
                     const r = await Backend.call('POST', '/api/litepan/search', { keyword: name, account_id: aid, global: false }, true, aid === -1 ? 25000 : 18000);
                     const items = r && Array.isArray(r.items) ? r.items : [];
@@ -11111,23 +11213,12 @@
                     });
                 } catch (_) {}
             }
-            // 3) 本地硬盘逐级列目录
-            if (out.length < 12 && accounts.some(a => Number(a && a.id) === -2)) {
-                let scope = null;
-                try { scope = await MediaMatcher.getMatchScope(false); } catch (_) { scope = null; }
-                const localVols = (scope && scope.mode === 'volume') ? ((scope.volumes || []).filter(v => Number(v.account_id) === -2)) : [];
-                if (localVols.length && !opt.scopeOnly) {
-                    try {
-                        const local = await this.discoverLocalAuthorFoldersLive(name, scope, { calls: 70, depth: 4 });
-                        local.forEach(x => push(x, '本地硬盘'));
-                    } catch (_) {}
-                }
-                if (!out.length && opt.localRoot !== false) {
-                    try {
-                        const local2 = await this.discoverLocalAuthorFoldersLive(name, null, { calls: 45, depth: 2 });
-                        local2.forEach(x => push(x, '本地硬盘'));
-                    } catch (_) {}
-                }
+            // 3) 本地硬盘：只在固定搜索范围包含本地硬盘/本地固定目录时，从范围内目录逐级列目录。
+            if (out.length < 12 && accounts.some(a => Number(a && a.id) === -2) && MediaMatcher.scopeNeedsLocalArk(scope)) {
+                try {
+                    const local = await this.discoverLocalAuthorFoldersLive(name, scope, { calls: 70, depth: 4 });
+                    local.forEach(x => push(x, '本地硬盘'));
+                } catch (_) {}
             }
             return out;
         }
@@ -11242,7 +11333,6 @@
                 let items = [];
                 let foundPrefix = '';
                 let matchErrors = [];
-                let globalFallback = false;
                 if (byAuthor) {
                     const pref = opts.auto ? list[0] : (list[0] || p.author);
                     matchEl.textContent = '正在按作者名「' + pref + '」匹配后端作者文件夹…';
@@ -11252,15 +11342,14 @@
                     items = (found.items || []).map(it => Object.assign({}, it, { matched_prefix: pref, author_match: true }));
                     foundPrefix = (p.prefixKinds && p.prefixKinds[pref] === 'author') ? pref : '';
                     if (foundPrefix) p.activePrefix = foundPrefix;
-                    globalFallback = !!found.globalFallback;
                     matchErrors = Array.isArray(found.errors) ? found.errors.slice() : [];
                 } else {
                     matchEl.textContent = opts.auto ? '正在按作品标题前缀自动匹配后端文件夹…' : ('正在按标题关键词「' + p.activePrefix + '」匹配后端文件夹…');
                     // 一次请求把所有标题前缀发给后端（不再逐个前缀串行请求），有结果就取匹配到的前缀。
-                    const res = await Backend.matchFoldersAuto(list);
+                    // v0.14：严格使用后端固定搜索范围（不再带 ignore_scope 全局回退）。
+                    const res = await Backend.matchFolders(list);
                     if (seq !== p.searchSeq) return;
                     if (Array.isArray(res.errors) && res.errors.length) matchErrors = res.errors;
-                    if (res.global_fallback) globalFallback = true;
                     const got = Array.isArray(res.items) ? res.items : [];
                     if (got.length) {
                         items = got;
@@ -11279,8 +11368,7 @@
                     matchEl.className = 'm3u8-push-match ok';
                     matchEl.textContent = (byAuthor
                         ? '已按作者名「' + p.author + '」匹配 ' + items.length + ' 个候选文件夹，已自动选择作者文件夹：'
-                        : '已按标题关键词「' + (foundPrefix || p.activePrefix || p.title) + '」匹配 ' + items.length + ' 个候选文件夹，请选择保存位置：')
-                        + (globalFallback ? '（固定匹配范围未命中，已跨范围匹配）' : '');
+                        : '已按标题关键词「' + (foundPrefix || p.activePrefix || p.title) + '」匹配 ' + items.length + ' 个候选文件夹，请选择保存位置：');
                     hintEl.textContent = useAuthor
                         ? '默认仅按作者名匹配（支持精确 / 模糊匹配）；点击上方标题关键词候选可按标题前缀匹配，点击候选可切换，也可用下方「手动选择文件夹」'
                         : '点击候选可切换，也可用下方「手动选择文件夹」';
@@ -15199,7 +15287,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.13 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
+        console.log('ARK视频下载器 v0.14 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端固定搜索范围锁定：目录搜索仅查固定目录，不做跨范围回退）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
