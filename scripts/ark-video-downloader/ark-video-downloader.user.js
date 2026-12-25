@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.12
-// @description  v0.12 修复 Emby 匹配（标题尾部广告词/站名噪音清理、前缀包含式标题 0.9 分兜底、多候选词与跨范围重试）、修复推送与订阅匹配文件夹失效（固定范围未命中自动跨范围 + 网盘/本地实时发现作者目录）、修复 Ark 匹配不显示（115 原生实时搜索兜底 + 跨范围重查 + 准确诊断）；设置新增悬浮播放器默认音量与默认静音播放
+// @version      0.13
+// @description  v0.13 全面提速 Emby 与 Ark 匹配：Emby 检索词按精确度排序并并发分批查询、命中即停，不再逐个串行等待；Ark 索引关键词并发查询、本地盘/115 实时搜索不再阻塞已命中的索引结果，网盘引擎与 115 直连兜底并行执行并限制耗时；保留 v0.12 的全部匹配修复与悬浮播放器音量设置
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -986,7 +986,7 @@
         SCOPE_TTL: 15 * 1000,
         EMBY_SEARCH_TTL: 5 * 60 * 1000,
         EMBY_SEARCH_DISK_TTL: 2 * 60 * 1000,
-        EMBY_SEARCH_CONCURRENCY: 3,
+        EMBY_SEARCH_CONCURRENCY: 4,
         _embySearchCache: new Map(),
         _embySearchPending: new Map(),
         _embySearchQueue: [],
@@ -1010,7 +1010,10 @@
         _engineSearchWin: null,
         _engineSearchLastAt: 0,
         ENGINE_SEARCH_TTL: 120 * 1000,
-        ENGINE_SEARCH_CONCURRENCY: 1,
+        ENGINE_SEARCH_CONCURRENCY: 2,
+        ARK_INDEX_TTL: 15 * 1000,
+        _arkIndexMemo: new Map(),
+        _arkIndexPending: new Map(),
         ENGINE_SEARCH_TIMEOUT: 25000,
         ENGINE_SEARCH_MIN_GAP: 350,
         ENGINE_SEARCH_WINDOW_MS: 60 * 1000,
@@ -1328,6 +1331,8 @@
             this._embyAuthPending.clear();
             if (this.arkDiag && this.arkDiag.clear) this.arkDiag.clear();
             if (this._engineSearchMemo && this._engineSearchMemo.clear) this._engineSearchMemo.clear();
+            if (this._arkIndexMemo && this._arkIndexMemo.clear) this._arkIndexMemo.clear();
+            if (this._arkIndexPending && this._arkIndexPending.clear) this._arkIndexPending.clear();
             this._engineAccountsCache = null;
             if (!keepScope) { this.scopeTs = 0; }
         },
@@ -1524,26 +1529,25 @@
             if (code && code[1]) add(code[1].replace(/_/g, '-'));
             const tokens = clean.split(/\s+/).filter(Boolean);
             // v0.12：以前所有检索词都带作者名开头，标题后面多出站点文字（如「_海角网」）时 Emby 按整串搜不到。
-            // 现在把完整去掉后缀的正题放在最前面，再补作者词、去作者词的核心标题、前两词和最长词。
+            // v0.13：检索词按命中精确度排序，前两个词（去后缀完整标题 + 首词/作者）并发查询即可命中；
+            // 去作者核心标题、最长特征词、前两词放到第二批兜底，未命中时不再串行打满 8 个请求。
             add(clean.slice(0, 120));
             if (tokens.length > 1) {
                 const first = tokens[0];
                 const asciiShort = /^[A-Za-z0-9-]+$/.test(first) && first.length < 5;
                 if (first.length >= 2 && !/^\d+$/.test(first) && !asciiShort) add(first.slice(0, 12));
                 else add(tokens.slice(0, 2).join(' ').slice(0, 16));
+                const rest = tokens.slice(1);
+                const sortedRest = rest.slice().sort((a, b) => b.length - a.length);
+                if (sortedRest[0] && sortedRest[0].length >= 2) add(sortedRest[0].slice(0, 40));
+                add(rest.join(' ').slice(0, 80));
                 add(tokens.slice(0, 2).join(' ').slice(0, 20));
-                const sorted = tokens.slice().sort((a, b) => b.length - a.length);
-                if (sorted[0] && sorted[0].length >= 2) add(sorted[0].slice(0, 40));
+                const sortedAll = tokens.slice().sort((a, b) => b.length - a.length);
+                if (sortedAll[0] && sortedAll[0].length >= 2) add(sortedAll[0].slice(0, 40));
             } else if (clean.length > 6) {
                 add(clean.slice(0, Math.min(clean.length, 12)));
             }
-            if (tokens.length > 2) {
-                add(tokens.slice(1).join(' ').slice(0, 80));
-                add(tokens.slice(1, 3).join(' ').slice(0, 40));
-                const sortedRest = tokens.slice(1).sort((a, b) => b.length - a.length);
-                if (sortedRest[0] && sortedRest[0].length >= 4) add(sortedRest[0].slice(0, 30));
-            }
-            return terms.slice(0, 8);
+            return terms.slice(0, 7);
         },
         _readEmbySearchDiskCache() {
             if (this._embySearchDisk) return this._embySearchDisk;
@@ -1678,19 +1682,30 @@
                         if (!prev || score > prev._score) found.set(m.id, Object.assign({}, m, { _score: score }));
                     });
                 };
-                // v0.12：以前碰到有候选或第二个词就停，导致带作者前缀的检索词搜不到正题时直接放弃。
-                // 现在逐个检索词尝试直到命中，最多 8 个词；连续失败 2 次才停止。
-                for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
-                    const term = terms[termIndex];
-                    try {
-                        const items = await this.embySearchApi(base, auth, term, !!force);
+                // v0.13：检索词已按精确度排序，这里分两批并发查询（同一批同时发出，命中即停）。
+                // v0.12 按顺序逐个 await，未命中时要串行等最多 8 次 Emby 搜索，是 Emby 匹配变慢的主因。
+                const runWave = async (wave) => {
+                    if (!wave.length) return { hit: false, items: 0, ok: false };
+                    const settled = await Promise.all(wave.map(term => this.embySearchApi(base, auth, term, !!force)
+                        .then(items => ({ ok: true, items }))
+                        .catch(e => ({ ok: false, e }))));
+                    let waveItems = 0;
+                    let waveOk = false;
+                    settled.forEach(res => {
+                        if (!res.ok) { lastErr = res.e; return; }
+                        waveOk = true;
                         anyOk = true;
-                        absorb(items, scope);
-                        if (found.size) break;
-                    } catch (e) {
-                        lastErr = e;
-                        if (termIndex >= 2) break;
-                    }
+                        const arr = Array.isArray(res.items) ? res.items : [];
+                        waveItems += arr.length;
+                        absorb(arr, scope);
+                    });
+                    return { hit: found.size > 0, items: waveItems, ok: waveOk };
+                };
+                // 第一波：去后缀完整标题 + 首词/作者（有编号时为 编号 + 完整标题），2 个并发请求。
+                const wave1 = await runWave(terms.slice(0, 2));
+                // 第二波兜底：第一波未命中时，补查去掉作者的核心标题 / 最长特征词 / 前两词（同样并发）。
+                if (!wave1.hit && wave1.ok && terms.length > 2) {
+                    await runWave(terms.slice(2, 5));
                 }
                 // 固定检索范围可能不包含候选所在的 Emby 路径（按范围过滤后为空）：忽略范围再匹配已返回的候选。
                 if (!found.size && allItems.length && scope && scope.mode && scope.mode !== 'global') {
@@ -1730,7 +1745,27 @@
         },
         async arkSearchApi(keyword, force) {
             if (!Backend.isConfigured()) throw new Error('请先在「后端连接」配置并登录 Ark-push');
-            return Backend.call('POST', '/api/ark/search', { keyword: String(keyword || ''), fresh: !!force }, true, 30000);
+            const key = String(keyword || '').trim().toLowerCase();
+            // v0.13：/api/ark/search 只查后端内存文件索引，相同关键词短时间缓存并合并并发请求，
+            // 同一页多张卡片共享作者词查询时只打后端一次。
+            if (!force) {
+                const rec = this._arkIndexMemo && this._arkIndexMemo.get(key);
+                if (rec && Date.now() - Number(rec.ts || 0) < (this.ARK_INDEX_TTL || 15000)) return rec.value;
+            }
+            if (!this._arkIndexPending) this._arkIndexPending = new Map();
+            const pendingKey = key + (force ? '#force' : '');
+            if (this._arkIndexPending.has(pendingKey)) return this._arkIndexPending.get(pendingKey);
+            const task = Backend.call('POST', '/api/ark/search', { keyword: String(keyword || ''), fresh: !!force }, true, 30000)
+                .then(r => {
+                    if (!this._arkIndexMemo) this._arkIndexMemo = new Map();
+                    if (this._arkIndexMemo.size > 200) this._arkIndexMemo.clear();
+                    this._arkIndexMemo.set(key, { ts: Date.now(), value: r });
+                    return r;
+                });
+            this._arkIndexPending.set(pendingKey, task);
+            const clear = () => { if (this._arkIndexPending && this._arkIndexPending.get(pendingKey) === task) this._arkIndexPending.delete(pendingKey); };
+            task.then(clear, clear);
+            return task;
         },
         _localSearchQueue: [],
         _localSearchActive: 0,
@@ -1742,6 +1777,8 @@
             this._localSearchPending = new Map();
             this._localSearchDiskCache = null;
             this._engineSearchMemo = new Map();
+            this._arkIndexMemo = new Map();
+            this._arkIndexPending = new Map();
             try { GM_setValue('m3u8_ark_local_search_cache', {}); } catch (_) {}
         },
         localSearchKeyword(title) {
@@ -1871,7 +1908,9 @@
             if (!this.scopeNeedsEngineArk(scope)) return [];
             const now = Date.now();
             const cache = this._engineAccountsCache;
-            if (force || !cache || now - Number(cache.ts || 0) > 60000) {
+            // v0.13：账号列表按 60s 缓存，刷新匹配（force）也不再重拉 /api/litepan/accounts；
+            // 账号列表变动很少，强制刷新会白白多等一次 15s 超时的请求。
+            if (!cache || now - Number(cache.ts || 0) > 60000) {
                 let accounts = null;
                 try {
                     const r = await Backend.call('POST', '/api/litepan/accounts', {}, true, 15000);
@@ -2059,7 +2098,7 @@
             return bits.join(' · ');
         },
         async _arkEngineLiveFallback(title, terms, scope, force, found, diag, absorb) {
-            const accounts = await this.arkEngineAccountIds(scope, force);
+            const accounts = await this.arkEngineAccountIds(scope, false);
             if (accounts.length) {
                 diag.engine.accounts = accounts.slice();
             } else {
@@ -2073,12 +2112,17 @@
             }
             // 实时搜索比索引查询昂贵：只用最精确的前两个关键词（完整标题 / 前两词），并限制频率。
             const termList = (Array.isArray(terms) && terms.length ? terms : this.titleTerms(title)).slice(0, 2);
+            // v0.13：同一关键词下所有网盘引擎账号并发搜索（原来是账号逐个 await），整体限时 7s；
+            // 第一个关键词已经返回候选时不再用第二个关键词重复实时搜索。
+            const deadline = Date.now() + 7000;
             let anyOk = false;
             let lastErr = null;
             for (let i = 0; i < termList.length; i += 1) {
+                if (found.size || Date.now() > deadline) break;
                 const term = termList[i];
-                for (let j = 0; j < accounts.length; j += 1) {
-                    const aid = accounts[j];
+                let gotItems = false;
+                await Promise.all(accounts.map(async (aid) => {
+                    if (Date.now() > deadline) return;
                     diag.engine.calls += 1;
                     try {
                         const r = await this.arkEngineSearchApi(aid, term, !!force);
@@ -2088,14 +2132,15 @@
                             if (t && diag.engine.errors.indexOf(t) < 0) diag.engine.errors.push(t);
                         });
                         const items = r && Array.isArray(r.items) ? r.items : [];
+                        if (items.length) gotItems = true;
                         items.forEach(x => { absorb(x); });
-                        if (found.size) return;
                     } catch (e) {
                         lastErr = e;
                         const msg = '账号 #' + aid + '：' + String((e && e.message) || e);
                         if (diag.engine.errors.indexOf(msg) < 0) diag.engine.errors.push(msg);
                     }
-                }
+                }));
+                if (found.size || gotItems) break;
             }
             if (!anyOk && lastErr) throw lastErr;
         },
@@ -2109,13 +2154,17 @@
             if (!diag.native) diag.native = { calls: 0, dirs: [], errors: [], skipped: '' };
             const nd = diag.native;
             let accounts = [];
-            try { accounts = (await Backend.listStorageAccounts(!!force)) || []; } catch (_) { accounts = []; }
+            // v0.13：读账号缓存即可，强刷匹配时不再强制重拉三个存储接口。
+            try { accounts = (await Backend.listStorageAccounts(false)) || []; } catch (_) { accounts = []; }
             const nativeAcc = accounts.find(a => Number(a && a.id) === -1);
             if (!nativeAcc) return;
             if (this._localSearchQueue && this._localSearchQueue.length > 16) {
                 nd.skipped = '115 实时搜索排队过多，本次跳过';
                 return;
             }
+            // v0.13：整个兜底限时 8s，作者名和完整标题两次实时搜索并发发出（原来串行，最坏要等两个 25s 超时），
+            // 目录列表改为最多 5 个目录、3 路并发（原来最多 6 个目录串行逐个列）。
+            const deadline = Date.now() + 8000;
             const actorKw = this.localSearchKeyword(title) || '';
             const coreTerm = String((Array.isArray(terms) && terms[0]) || this.cleanTitle(title) || title || '').trim();
             const dirs = [];
@@ -2143,28 +2192,23 @@
                 const t = String(msg || '').trim();
                 if (t && nd.errors.indexOf(t) < 0) nd.errors.push(t);
             };
-            // 1) 作者名（中文）触发现实演员目录发现
-            if (actorKw && actorKw.length >= 2) {
+            // 1) 作者名（中文）触发演员目录发现；2) 去后缀完整标题直接查 115 索引 —— 两者并发。
+            const searches = [];
+            if (actorKw && actorKw.length >= 2) searches.push({ keyword: actorKw, withNotes: true });
+            if (coreTerm && coreTerm.length >= 2 && coreTerm !== actorKw) searches.push({ keyword: coreTerm, withNotes: false });
+            await Promise.all(searches.map(async (s) => {
+                if (Date.now() > deadline) return;
                 nd.calls += 1;
                 try {
-                    const r = await Backend.call('POST', '/api/litepan/search', { keyword: actorKw, account_id: -1, global: false }, true, 25000);
+                    const r = await Backend.call('POST', '/api/litepan/search', { keyword: s.keyword, account_id: -1, global: false }, true, 12000);
                     const items = r && Array.isArray(r.items) ? r.items : [];
                     items.forEach(x => { if (x && !x.is_dir) absorb(x); });
                     collectDirs(items);
-                    (r && Array.isArray(r.errors) ? r.errors : []).forEach(pushNote);
+                    if (s.withNotes) (r && Array.isArray(r.errors) ? r.errors : []).forEach(pushNote);
                 } catch (e) { pushErr(e); }
-            }
-            // 2) 用去后缀的完整标题直接查一次 115 索引（fileindex + 当前目录/演员发现）
-            if (coreTerm && coreTerm.length >= 2 && coreTerm !== actorKw) {
-                nd.calls += 1;
-                try {
-                    const r = await Backend.call('POST', '/api/litepan/search', { keyword: coreTerm, account_id: -1, global: false }, true, 25000);
-                    const items = r && Array.isArray(r.items) ? r.items : [];
-                    items.forEach(x => { if (x && !x.is_dir) absorb(x); });
-                    collectDirs(items);
-                } catch (e) { pushErr(e); }
-            }
+            }));
             nd.dirs = dirs.slice(0, 8);
+            if (found.size) return;
             const accLabel = String(nativeAcc.name || '115 网盘');
             const mkItem = (it, dir, fallbackName) => {
                 const nm = String((it && it.name) || fallbackName || '');
@@ -2180,10 +2224,9 @@
                 };
             };
             // 3) 进入演员目录实时列目录，按完整标题匹配视频文件（目录内的子文件夹名命中标题时再进一层）
-            const maxDirs = Math.min(dirs.length, 6);
-            for (let i = 0; i < maxDirs; i += 1) {
-                if (found.size) return;
-                const dir = dirs[i];
+            const listQueue = dirs.slice(0, 5);
+            const listOneDir = async (dir) => {
+                if (found.size || Date.now() > deadline) return;
                 nd.calls += 1;
                 try {
                     const r = await Backend.listDirs(-1, '', dir);
@@ -2200,7 +2243,7 @@
                         absorb(mkItem(it, dir));
                     });
                     for (const sd of subDirs.slice(0, 3)) {
-                        if (found.size) return;
+                        if (found.size || Date.now() > deadline) return;
                         nd.calls += 1;
                         try {
                             const r2 = await Backend.listDirs(-1, sd.id != null ? String(sd.id) : '', sd.path);
@@ -2209,7 +2252,14 @@
                         } catch (e) { pushErr(e); }
                     }
                 } catch (e) { pushErr(e); }
-            }
+            };
+            const worker = async () => {
+                while (listQueue.length && !found.size && Date.now() <= deadline) {
+                    const dir = listQueue.shift();
+                    await listOneDir(dir);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(3, listQueue.length) }, worker));
         },
         async matchArk(title, cfg, force) {
             const scope = await this.getMatchScope(force);
@@ -2226,75 +2276,118 @@
                 const diag = this._newArkDiag(title, scope);
                 const pool = [];
                 let lastErr = null;
+                let finished = false;
                 const makeAbsorb = (sc) => (x) => {
-                    if (!x) return;
+                    if (!x || finished) return;
                     if (pool.indexOf(x) < 0) pool.push(x);
                     this._absorbArkItem(found, sc, title, x);
                 };
-                const runSearch = async (sc, absorb) => {
-                    for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
-                        const term = terms[termIndex];
-                        try {
-                            const jobs = [this.arkSearchApi(term, !!force)];
-                            // 本地盘按标题前缀查一次并缓存（同作者多个标题共享一次扫描结果），再在本地做相似匹配。
-                            if (termIndex === 0 && this.scopeNeedsLocalArk(sc)) jobs.push(this.arkLocalSearchApi(localKey || term, !!force));
-                            const settled = await Promise.all(jobs.map(job => job.then(r => ({ ok: true, r })).catch(e => ({ ok: false, e }))));
-                            let anyOk = false;
-                            settled.forEach((res, jobIndex) => {
-                                if (!res.ok) {
-                                    if (res.e) lastErr = res.e;
-                                    const msg = String((res.e && res.e.message) || res.e || '');
-                                    const bucket = jobIndex === 0 ? diag.index.errors : diag.local.errors;
-                                    if (msg && bucket.indexOf(msg) < 0) bucket.push(msg);
-                                    return;
-                                }
-                                anyOk = true;
-                                const r = res.r;
-                                if (jobIndex === 0) {
-                                    diag.index.ok += 1;
-                                    if (r && r.building) diag.index.building = true;
-                                    if (r && r.source) diag.index.source = String(r.source);
-                                    (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
-                                        const msg = String(x || '');
-                                        if (msg && diag.index.errors.indexOf(msg) < 0) diag.index.errors.push(msg);
-                                    });
-                                } else {
-                                    diag.local.ok += 1;
-                                    (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
-                                        const msg = String(x || '');
-                                        if (msg && diag.local.errors.indexOf(msg) < 0) diag.local.errors.push(msg);
-                                    });
-                                }
-                                const items = r && Array.isArray(r.items) ? r.items : [];
-                                if (!items.length) { if (jobIndex === 0) diag.index.empty += 1; return; }
-                                items.forEach(x => absorb(x));
+                // v0.13：等待一组任务全部结束，但任意一个任务带回命中结果就提前返回，
+                // 不再因为某个慢接口（本地盘全盘扫描 / 网盘实时搜索）拖住已经命中的匹配。
+                const raceSettled = async (promises) => {
+                    if (!promises.length) return;
+                    await new Promise(resolve => {
+                        let left = promises.length;
+                        let done = false;
+                        const finish = () => { if (!done) { done = true; resolve(); } };
+                        promises.forEach(p => {
+                            Promise.resolve(p).then(() => {
+                                if (found.size) { finish(); return; }
+                                left -= 1;
+                                if (left <= 0) finish();
+                            }, () => {
+                                left -= 1;
+                                if (left <= 0) finish();
                             });
-                            if (!anyOk && lastErr) throw lastErr;
-                            if (found.size) break;
-                        } catch (e) { lastErr = e; }
-                    }
-                    // 新版后端 /api/ark/search 只查文件索引（目录缓存），索引没收录时永远 0 结果。
-                    // 用 /api/litepan/search 对索引范围内的网盘引擎账号做实时搜索兜底，
-                    // 以及 115 直连（-1）的演员目录实时发现 + 列目录兜底；命中后后端也会写回文件索引。
-                    if (!found.size) {
-                        try { await this._arkEngineLiveFallback(title, terms, sc, force, found, diag, absorb); }
-                        catch (e) { const m = String((e && e.message) || e); if (diag.engine.errors.indexOf(m) < 0) diag.engine.errors.push(m); }
-                    }
-                    if (!found.size) {
-                        try { await this._arkNativeLiveFallback(title, terms, sc, force, found, diag, absorb); }
-                        catch (e) { const m = String((e && e.message) || e); if (diag.native && diag.native.errors.indexOf(m) < 0) diag.native.errors.push(m); }
-                    }
+                        });
+                    });
                 };
-                await runSearch(scope, makeAbsorb(scope));
+                const pushIndexError = (e) => {
+                    const msg = String((e && e.message) || e || '');
+                    if (msg && diag.index.errors.indexOf(msg) < 0) diag.index.errors.push(msg);
+                };
+                const pushLocalError = (e) => {
+                    const msg = String((e && e.message) || e || '');
+                    if (msg && diag.local.errors.indexOf(msg) < 0) diag.local.errors.push(msg);
+                };
+                // 1) 索引检索：所有关键词并发查 /api/ark/search（v0.12 是串行逐个查），本地盘前缀搜索同时发出。
+                const absorbScope = makeAbsorb(scope);
+                const indexJobs = [];
+                terms.slice(0, 4).forEach(term => {
+                    indexJobs.push((async () => {
+                        try {
+                            const r = await this.arkSearchApi(term, !!force);
+                            diag.index.ok += 1;
+                            if (r && r.building) diag.index.building = true;
+                            if (r && r.source) diag.index.source = String(r.source);
+                            (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
+                                const msg = String(x || '');
+                                if (msg && diag.index.errors.indexOf(msg) < 0) diag.index.errors.push(msg);
+                            });
+                            const items = r && Array.isArray(r.items) ? r.items : [];
+                            if (!items.length) { diag.index.empty += 1; return; }
+                            items.forEach(x => absorbScope(x));
+                        } catch (e) {
+                            lastErr = e;
+                            pushIndexError(e);
+                        }
+                    })());
+                });
+                // 本地盘按标题前缀查一次并缓存（同作者多个标题共享一次扫描结果），再在本地做相似匹配。
+                if (this.scopeNeedsLocalArk(scope)) {
+                    indexJobs.push((async () => {
+                        try {
+                            const r = await this.arkLocalSearchApi(localKey || terms[0] || title, !!force);
+                            diag.local.ok += 1;
+                            (r && Array.isArray(r.errors) ? r.errors : []).forEach(x => {
+                                const msg = String(x || '');
+                                if (msg && diag.local.errors.indexOf(msg) < 0) diag.local.errors.push(msg);
+                            });
+                            const items = r && Array.isArray(r.items) ? r.items : [];
+                            items.forEach(x => absorbScope(x));
+                        } catch (e) {
+                            lastErr = e;
+                            pushLocalError(e);
+                        }
+                    })());
+                }
+                await raceSettled(indexJobs);
+                // 新版后端 /api/ark/search 只查文件索引（目录缓存），索引没收录时永远 0 结果。
+                // 用 /api/litepan/search 对索引范围内的网盘引擎账号做实时搜索兜底，
+                // 以及 115 直连（-1）的演员目录实时发现 + 列目录兜底；命中后后端也会写回文件索引。
+                // v0.13：两种兜底并发执行、各自限时，谁先命中用谁（v0.12 是串行，最坏要等几十秒）。
+                const liveFallback = async (sc, absorb) => {
+                    const jobs = [];
+                    if (this.scopeNeedsEngineArk(sc)) {
+                        jobs.push((async () => {
+                            try { await this._arkEngineLiveFallback(title, terms, sc, force, found, diag, absorb); }
+                            catch (e) { const m = String((e && e.message) || e); if (diag.engine.errors.indexOf(m) < 0) diag.engine.errors.push(m); }
+                        })());
+                    }
+                    // 115 直连账号(-1) 不在固定匹配范围（卷/池）的账号列表里：无论如何都用全局范围并发查询，
+                    // 命中后再判断是否落在固定范围内、未落在范围内则标记为跨范围命中。
+                    const nativeAbsorb = (!sc || !sc.mode || sc.mode === 'global') ? absorb : makeAbsorb({ mode: 'global' });
+                    jobs.push((async () => {
+                        try { await this._arkNativeLiveFallback(title, terms, { mode: 'global' }, force, found, diag, nativeAbsorb); }
+                        catch (e) { const m = String((e && e.message) || e); if (diag.native && diag.native.errors.indexOf(m) < 0) diag.native.errors.push(m); }
+                    })());
+                    await raceSettled(jobs);
+                };
+                if (!found.size) await liveFallback(scope, absorbScope);
+                // 固定检索范围（卷搜索）命中为空、但全局兜底找到了范围外的文件时，标记为跨范围命中。
+                if (found.size && scope && scope.mode !== 'global') {
+                    const anyInScope = [...found.values()].some(it => this.scopeAllowsArkItem(scope, it));
+                    if (!anyInScope) diag.crossScope = true;
+                }
                 if (!found.size && scope && scope.mode !== 'global') {
                     // v0.12：固定匹配范围（卷搜索）只覆盖指定目录/账号，范围外已下载的视频会被全部过滤掉。
-                    // 固定范围没命中时，用全局范围重新匹配已拿到的候选，并补查一次网盘引擎账号。
+                    // 固定范围没命中时，用全局范围复核已拿到的候选，并补查一次全局网盘引擎账号。
                     const absorbGlobal = makeAbsorb({ mode: 'global' });
                     pool.forEach(x => { this._absorbArkItem(found, { mode: 'global' }, title, x); });
                     if (!found.size) {
                         let needEngine = true;
                         try {
-                            const allIds = await this.arkEngineAccountIds({ mode: 'global' }, force);
+                            const allIds = await this.arkEngineAccountIds({ mode: 'global' }, false);
                             const doneIds = (Array.isArray(diag.engine.accounts) ? diag.engine.accounts : []).map(Number);
                             needEngine = allIds.some(id => doneIds.indexOf(Number(id)) < 0);
                         } catch (_) { needEngine = true; }
@@ -2305,6 +2398,7 @@
                     }
                     if (found.size) diag.crossScope = true;
                 }
+                finished = true;
                 if (!found.size && lastErr) throw lastErr;
                 const list = [...found.values()]
                     .sort((a, b) => b._score - a._score)
@@ -3848,7 +3942,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.12</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.13</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4587,7 +4681,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.12 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.13 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -15105,7 +15199,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.12 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
+        console.log('ARK视频下载器 v0.13 已启动（视频磁吸下载、Emby 标题匹配、Ark 标题匹配、后端搜索范围锁定）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
