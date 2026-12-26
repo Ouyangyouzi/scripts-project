@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ARK视频下载器
 // @namespace    https://github.com/yourusername/ark-video-downloader
-// @version      0.15
-// @description  v0.15 推送提速：推送弹窗点推送立即中止后台匹配并提交（不再排在慢匹配请求后面等一两分钟），作者文件夹匹配合并为一次请求、去掉失败重试，实时发现只在固定范围内并行执行并限时（演员目录/网盘搜索/本地遍历）+ 60 秒短缓存；播放器：悬浮窗改用视频下方自定义控制条（播放/进度/音量/全屏）不遮挡画面，顶部「新标签打开」改为「PotPlayer播放」，移除「系统默认播放器」选项，hls.js 升级 1.7.5 并改进分片解密/解析失败与网络错误的重试上限和诊断提示
+// @version      0.16
+// @description  v0.16 修复推送「手动选择文件夹」误报没有可用存储账号：放宽账号接口超时（6.5s/5.5s/4.5s）并记录每个来源的真实失败原因，读取失败/超时/登录失效时明确显示原因并可点「重试」；每次打开选择器强制刷新账号、不再用 60 秒缓存压制新添加账号；残缺结果不再写入缓存；仅检测到 115 网页 Cookie 直连账号（不支持上传保存）时给出明确提示；修复无账号时仍沿用上次账号 ID 导致按钮可点的问题；搜索范围选择器同步强制刷新并显示真实错误
 // @author       Optimized Community
 // @match        *://*/*
 // @exclude      *://*.google.com/*
@@ -889,7 +889,9 @@
         async listStorageAccounts(force) {
             const now = Date.now();
             if (!force && Array.isArray(this._storageAccountsCache) && now - (this._storageAccountsCacheAt || 0) < 60000) {
-                return this._storageAccountsCache.slice();
+                const cached = this._storageAccountsCache.slice();
+                cached.diag = this._storageAccountsDiag || { at: this._storageAccountsCacheAt || 0, sources: {}, errors: [], complete: true, cached: true };
+                return cached;
             }
             const out = [];
             const seen = new Set();
@@ -905,25 +907,56 @@
                     native_local: raw.native_local === true || id === -2
                 });
             };
-            // 三个接口并行读取并各自限时：任一存储引擎慢/未配置时不阻塞整个选择器，
-            // 本地硬盘与可用网盘账号拿到就立即展示。
-            const soft = (promise, ms) => Promise.race([
-                promise.catch(() => null),
-                new Promise(resolve => setTimeout(() => resolve(null), ms))
-            ]);
+            // v0.16：三个接口并行读取并分别记录成功/失败原因与耗时。
+            // 旧版超时过紧（lp 2.5s / storage 1.5s / local 1.5s）且把所有异常直接吞成 null，
+            // 后端首次连接网盘引擎稍慢或登录态失效时会误显示「没有可用存储账号」。
+            const errors = [];
+            const diag = { at: Date.now(), sources: {}, errors, complete: false };
+            const run = async (name, label, promise, timeoutMs) => {
+                const t0 = Date.now();
+                try {
+                    const res = await Promise.race([
+                        promise,
+                        new Promise((_, reject) => setTimeout(() => reject(new Error('请求超时（' + Math.round(timeoutMs / 1000) + ' 秒）')), timeoutMs))
+                    ]);
+                    diag.sources[name] = { ok: true, ms: Date.now() - t0 };
+                    return res;
+                } catch (err) {
+                    const msg = (err && err.message) ? err.message : String(err || '未知错误');
+                    diag.sources[name] = { ok: false, ms: Date.now() - t0, error: msg };
+                    errors.push({ source: name, label, message: msg });
+                    return null;
+                }
+            };
+            // 后端 /api/litepan/accounts 首次连接引擎时自身最多会等 3s + 10s + 10s，这里给 6.5s；
+            // /api/storage/accounts 代理引擎账号列表给 5.5s；/api/local/status 给 4.5s。
             const [lp, sa, ls] = await Promise.all([
-                soft(this.call('POST', '/api/litepan/accounts', {}, true, 2500), 2800),
-                soft(this.call('GET', '/api/storage/accounts', null, true, 1500), 1700),
-                soft(this.call('GET', '/api/local/status', null, true, 1500), 1700)
+                run('lp', '网盘账号', this.call('POST', '/api/litepan/accounts', {}, true, 6000), 6500),
+                run('sa', '存储账号', this.call('GET', '/api/storage/accounts', null, true, 5000), 5500),
+                run('ls', '本地硬盘', this.call('GET', '/api/local/status', null, true, 4000), 4500)
             ]);
             if (lp && Array.isArray(lp.accounts)) lp.accounts.forEach(add);
             if (sa && Array.isArray(sa.data)) sa.data.forEach(a => { if (a && a.is_active !== false) add(a); });
             if (ls && ls.configured) add({ id: -2, name: ls.name || (ls.account && ls.account.name) || '本地硬盘', native_local: true, driver: 'localfs' });
-            if (out.length) {
-                this._storageAccountsCache = out.slice();
-                this._storageAccountsCacheAt = Date.now();
+            diag.complete = errors.length === 0;
+            const usable = out.some(a => Number(a.id) > 0 || Number(a.id) === -2);
+            // v0.16：只在三个来源全部成功且包含可用上传账号时缓存 60 秒；
+            // 部分超时/失败的结果不写入缓存，避免把「只剩本地硬盘」之类的残缺列表压制新添加的账号。
+            if (diag.complete) {
+                if (usable) {
+                    this._storageAccountsCache = out.slice();
+                    this._storageAccountsCacheAt = Date.now();
+                } else {
+                    this._storageAccountsCache = null;
+                    this._storageAccountsCacheAt = 0;
+                }
             }
+            this._storageAccountsDiag = diag;
+            out.diag = diag;
             return out;
+        },
+        getStorageAccountsDiag() {
+            return this._storageAccountsDiag || null;
         },
         async listTasks() {
             return this.call('GET', '/api/downloader/tasks');
@@ -2659,8 +2692,22 @@
         async getStorageAccounts(force) {
             if (!force && this._storageAccounts && Date.now() - this._storageAccountsAt < 5 * 60 * 1000) return this._storageAccounts;
             if (!this._storageAccountsPromise) {
-                this._storageAccountsPromise = Backend.listStorageAccounts()
-                    .then(list => { this._storageAccounts = Array.isArray(list) ? list : []; this._storageAccountsAt = Date.now(); return this._storageAccounts; })
+                this._storageAccountsPromise = Backend.listStorageAccounts(!!force)
+                    .then(list => {
+                        const arr = Array.isArray(list) ? list : [];
+                        const complete = !(arr.diag && arr.diag.errors && arr.diag.errors.length);
+                        const usable = arr.some(a => Number(a.id) > 0 || Number(a.id) === -2);
+                        // v0.16：只在账号来源全部成功且包含可用上传账号时缓存 5 分钟，
+                        // 避免一次超时/401 的残缺列表让匹配在 5 分钟内都找不到网盘账号。
+                        if (complete && usable) {
+                            this._storageAccounts = arr;
+                            this._storageAccountsAt = Date.now();
+                        } else if (!this._storageAccounts) {
+                            this._storageAccounts = arr;
+                            this._storageAccountsAt = 0;
+                        }
+                        return arr;
+                    })
                     .catch(() => { this._storageAccounts = this._storageAccounts || []; return this._storageAccounts; })
                     .finally(() => { this._storageAccountsPromise = null; });
             }
@@ -4080,7 +4127,7 @@
                             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 2.6 4.8 13.3h5.8L9.8 21.4 18.9 10.4h-5.9z" fill="currentColor" stroke="none"></path><path d="M5.2 19.8h4.1" stroke="rgba(255,255,255,.72)" stroke-width="1.7"></path></svg>
                         </div>
                         <div class="m3u8-brand-copy">
-                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.15</span></div>
+                            <div class="m3u8-brand-title">ARK视频下载器 <span class="m3u8-brand-ver">v0.16</span></div>
                             <div class="m3u8-brand-subtitle">视频下载 · Emby 匹配 · Ark 匹配</div>
                         </div>
                     </div>
@@ -4839,7 +4886,7 @@
                 <div class="m3u8-settings-head">
                     <div class="m3u8-settings-title">
                         <span class="m3u8-settings-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2z" transform="translate(-1 -1) scale(1.08)"></path></svg></span>
-                        <div><b>设置中心</b><small>ARK视频下载器 v0.15 · 下载 · 匹配 · 后端</small></div>
+                        <div><b>设置中心</b><small>ARK视频下载器 v0.16 · 下载 · 匹配 · 后端</small></div>
                     </div>
                     <button id="m3u8-close-settings-btn" class="m3u8-icon-btn" aria-label="关闭设置"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg></button>
                 </div>
@@ -8801,6 +8848,7 @@
                 '      <select id="m3u8-fp-account"></select>',
                 '      <input type="text" id="m3u8-fp-search" placeholder="筛选当前目录文件夹…" autocomplete="off">',
                 '      <button type="button" class="m3u8-push-btn ghost" id="m3u8-fp-root">根目录</button>',
+                '      <button type="button" class="m3u8-push-btn ghost" id="m3u8-fp-retry" style="display:none" title="重新读取存储账号">重试</button>',
                 '    </div>',
                 '    <div class="m3u8-fp-crumbs" id="m3u8-fp-crumbs"></div>',
                 '    <div class="m3u8-fp-list" id="m3u8-fp-list"></div>',
@@ -8824,6 +8872,11 @@
                 const st = this.fpState;
                 if (!st || st.busy || st.loading) return;
                 this.folderPickerNav('', []);
+            });
+            q('#m3u8-fp-retry').addEventListener('click', () => {
+                const st = this.fpState;
+                if (!st || st.busy || st.loading || st.creating) return;
+                this.loadFolderPickerAccounts(st, true);
             });
             q('#m3u8-fp-account').addEventListener('change', (e) => {
                 const st = this.fpState;
@@ -8900,13 +8953,18 @@
             if (curEl) curEl.textContent = '当前:' + (st.path || '根目录');
             const okBtn = q('#m3u8-fp-ok');
             if (okBtn) {
-                okBtn.disabled = !st.accountId || st.loading || st.busy;
+                okBtn.disabled = !st.accountId || st.loading || st.busy || st.creating;
                 okBtn.textContent = st.okText || '选择当前目录';
             }
             const newBtn = q('#m3u8-fp-new');
-            if (newBtn) newBtn.disabled = !st.accountId || st.loading || st.busy;
+            if (newBtn) newBtn.disabled = !st.accountId || st.loading || st.busy || st.creating;
             const rootBtn = q('#m3u8-fp-root');
-            if (rootBtn) rootBtn.disabled = !st.accountId || st.loading || st.busy || !(st.stack || []).length;
+            if (rootBtn) rootBtn.disabled = !st.accountId || st.loading || st.busy || st.creating || !(st.stack || []).length;
+            const retryBtn = q('#m3u8-fp-retry');
+            if (retryBtn) {
+                retryBtn.style.display = st.canRetry ? '' : 'none';
+                retryBtn.disabled = st.loading || st.busy || st.creating;
+            }
             const accSel = q('#m3u8-fp-account');
             if (accSel) accSel.disabled = st.busy || st.creating || st.loading;
             const searchEl = q('#m3u8-fp-search');
@@ -9002,11 +9060,13 @@
                 st.loading = false;
                 st.items = Array.isArray(d.items) ? d.items : [];
                 if (d.parent_id != null && String(d.parent_id) !== '') st.parentId = String(d.parent_id);
+                if (hint) hint.textContent = st.hint || '';
                 this.renderFolderPicker(st);
             } catch (err) {
                 if (this.fpState !== st || seq !== st.seq) return;
                 st.loading = false;
                 st.error = '读取目录失败：' + (err.message || err);
+                if (hint) hint.textContent = st.hint || '';
                 this.renderFolderPicker(st);
             }
         }
@@ -9040,7 +9100,9 @@
                 title: opts.title || '选择文件夹',
                 desc: opts.desc || '',
                 okText: opts.okText || '选择当前目录',
-                accountId: Number(opts.accountId) || 0,
+                accountId: 0,
+                wantAccountId: Number(opts.accountId) || 0,
+                wantPath: String(opts.path || ''),
                 accounts: [],
                 parentId: '',
                 path: '',
@@ -9049,6 +9111,9 @@
                 filter: '',
                 loading: true,
                 error: '',
+                hint: '',
+                canRetry: false,
+                accountsSeq: 0,
                 creating: false,
                 creatingCommitting: false,
                 busy: false,
@@ -9066,37 +9131,100 @@
             q('#m3u8-fp-hint').textContent = '';
             this.renderFolderPicker(st);
             this.folderPicker.style.display = 'flex';
+            // v0.16：每次打开选择器都强制刷新存储账号（不走 60 秒缓存），
+            // 用户刚在 Ark 后端添加的账号能立即出现；失败时显示真实原因并可点「重试」。
+            await this.loadFolderPickerAccounts(st, true);
+        }
+
+        formatStorageAccountErrors(errs) {
+            const byMsg = new Map();
+            (errs || []).forEach(e => {
+                const msg = String((e && e.message) || e || '未知错误');
+                const label = String((e && e.label) || '');
+                if (!byMsg.has(msg)) byMsg.set(msg, []);
+                if (label && byMsg.get(msg).indexOf(label) < 0) byMsg.get(msg).push(label);
+            });
+            const parts = [];
+            byMsg.forEach((labels, msg) => {
+                parts.push((labels.length ? labels.join('/') + '：' : '') + msg);
+            });
+            return parts.join('；') || '未知错误';
+        }
+
+        async loadFolderPickerAccounts(st, force) {
+            if (!st || this.fpState !== st || !this.folderPicker) return;
+            const q = sel => this.folderPicker.querySelector(sel);
+            const aseq = ++st.accountsSeq;
+            st.loading = true;
+            st.error = '';
+            st.hint = '';
+            st.canRetry = false;
+            st.accountId = 0;
+            st.accounts = [];
+            st.items = [];
+            st.stack = [];
+            st.path = '';
+            st.parentId = '';
+            q('#m3u8-fp-account').innerHTML = '<option value="0">加载存储账号…</option>';
+            q('#m3u8-fp-hint').textContent = '';
+            this.renderFolderPicker(st);
+            let raw = [];
             try {
-                const accounts = (await Backend.listStorageAccounts()).filter(a => Number(a.id) > 0 || Number(a.id) === -2);
-                if (this.fpState !== st) return;
-                st.accounts = accounts;
-                if (!accounts.length) {
-                    st.loading = false;
-                    st.error = '没有可用存储账号，请先在 Ark 后端添加本地硬盘或网盘存储账号';
-                    q('#m3u8-fp-account').innerHTML = '<option value="0">没有可用存储账号</option>';
-                    this.renderFolderPicker(st);
-                    return;
-                }
-                q('#m3u8-fp-account').innerHTML = accounts.map(a =>
-                    '<option value="' + a.id + '">' + Utils.escapeHTML(String(a.name || a.driver || ('账号 #' + a.id))) + '</option>'
-                ).join('');
-                const wantId = Number(opts.accountId) || 0;
-                const picked = accounts.find(a => Number(a.id) === wantId) || accounts[0];
-                st.accountId = Number(picked.id);
-                q('#m3u8-fp-account').value = String(st.accountId);
-                let opened = false;
-                if (opts.path && wantId && Number(picked.id) === wantId) {
-                    try { opened = await this.folderPickerResolvePath(st, st.accountId, opts.path); } catch (_) { opened = false; }
-                }
-                if (this.fpState !== st) return;
-                if (!opened) await this.folderPickerNav('', []);
+                raw = (await Backend.listStorageAccounts(!!force)) || [];
             } catch (err) {
-                if (this.fpState !== st) return;
+                if (this.fpState !== st || aseq !== st.accountsSeq) return;
                 st.loading = false;
+                st.canRetry = true;
                 st.error = '读取存储账号失败：' + (err.message || err);
                 q('#m3u8-fp-account').innerHTML = '<option value="0">读取失败</option>';
                 this.renderFolderPicker(st);
+                return;
             }
+            if (this.fpState !== st || aseq !== st.accountsSeq) return;
+            const diag = raw.diag || Backend.getStorageAccountsDiag?.() || null;
+            const errs = (diag && Array.isArray(diag.errors)) ? diag.errors : [];
+            const usable = raw.filter(a => Number(a.id) > 0 || Number(a.id) === -2);
+            const nativeOnly = raw.filter(a => Number(a.id) === -1);
+            st.accounts = usable;
+            if (!usable.length) {
+                st.loading = false;
+                st.canRetry = true;
+                if (errs.length) {
+                    st.error = '读取存储账号失败：' + this.formatStorageAccountErrors(errs);
+                    q('#m3u8-fp-account').innerHTML = '<option value="0">读取失败</option>';
+                } else if (nativeOnly.length) {
+                    st.error = '仅检测到 115 网页 Cookie 直连账号（' + nativeOnly.map(a => a.name || '115 网页 Cookie').join('、') + '），Ark 后端暂不支持向该账号上传保存。请在 Ark 后端的「存储账号」使用网盘引擎登录 115 网盘，或添加本地硬盘后点「重试」。';
+                    q('#m3u8-fp-account').innerHTML = '<option value="0">无可用上传账号</option>';
+                } else {
+                    st.error = '没有可用存储账号，请先在 Ark 后端添加本地硬盘或网盘存储账号';
+                    q('#m3u8-fp-account').innerHTML = '<option value="0">没有可用存储账号</option>';
+                }
+                this.renderFolderPicker(st);
+                return;
+            }
+            q('#m3u8-fp-account').innerHTML = usable.map(a =>
+                '<option value="' + a.id + '">' + Utils.escapeHTML(String(a.name || a.driver || ('账号 #' + a.id))) + '</option>'
+            ).join('');
+            const wantId = Number(st.wantAccountId) || 0;
+            const picked = usable.find(a => Number(a.id) === wantId) || usable[0];
+            st.accountId = Number(picked.id);
+            q('#m3u8-fp-account').value = String(st.accountId);
+            if (errs.length) {
+                st.hint = '部分存储账号来源读取失败（' + this.formatStorageAccountErrors(errs) + '），如缺少账号可点「重试」。';
+                st.canRetry = true;
+            } else if (nativeOnly.length) {
+                st.hint = '已忽略 115 网页 Cookie 直连账号（' + nativeOnly.map(a => a.name || '115 网页 Cookie').join('、') + '）：Ark 后端不支持向该账号上传保存。';
+            }
+            let opened = false;
+            if (st.wantPath && wantId && Number(picked.id) === wantId) {
+                try { opened = await this.folderPickerResolvePath(st, st.accountId, st.wantPath); } catch (_) { opened = false; }
+            }
+            if (this.fpState !== st || aseq !== st.accountsSeq) return;
+            if (!opened) await this.folderPickerNav('', []);
+            if (this.fpState !== st || aseq !== st.accountsSeq) return;
+            const hint = q('#m3u8-fp-hint');
+            if (hint) hint.textContent = st.hint || '';
+            this.renderFolderPicker(st);
         }
 
         startFolderPickerNewFolder() {
@@ -11137,11 +11265,12 @@
             }
         }
 
-        async ensurePushAccounts(p) {
-            if (p.accounts.length) return p.accounts;
-            const accounts = await Backend.listStorageAccounts();
+        async ensurePushAccounts(p, force) {
+            if (!force && p.accounts.length && p.accountsComplete !== false) return p.accounts;
+            const accounts = await Backend.listStorageAccounts(!!force);
             if (this.pushState !== p) return [];
             p.accounts = accounts;
+            p.accountsComplete = !(accounts && accounts.diag && accounts.diag.errors && accounts.diag.errors.length);
             return accounts;
         }
 
@@ -11156,10 +11285,17 @@
             dirsEl.innerHTML = '<div class="m3u8-push-scope-empty">正在读取存储账号…</div>';
             hint.textContent = '';
             try {
-                const allAccounts = await this.ensurePushAccounts(p);
+                // v0.16：强制刷新账号列表，避免使用弹窗打开时的残缺/过期账号缓存。
+                const allAccounts = await this.ensurePushAccounts(p, true);
                 if (this.pushState !== p) return;
                 const accounts = allAccounts.filter(a => Number(a.id) > 0 || Number(a.id) === -2);
-                if (!accounts.length) throw new Error('没有可用的存储账号');
+                if (!accounts.length) {
+                    const nativeOnly = allAccounts.filter(a => Number(a.id) === -1);
+                    const errs = (allAccounts.diag && allAccounts.diag.errors) || [];
+                    if (errs.length) throw new Error('读取存储账号失败：' + this.formatStorageAccountErrors(errs));
+                    if (nativeOnly.length) throw new Error('仅检测到 115 网页 Cookie 直连账号（' + nativeOnly.map(a => a.name || '115 网页 Cookie').join('、') + '），Ark 后端不支持向该账号上传保存。请在 Ark 后端的「存储账号」使用网盘引擎登录 115 网盘，或添加本地硬盘。');
+                    throw new Error('没有可用的存储账号，请先在 Ark 后端添加本地硬盘或网盘存储账号');
+                }
                 const sel = q('#m3u8-push-scope-account');
                 sel.innerHTML = accounts.map(a => '<option value="' + a.id + '">' + Utils.escapeHTML(a.name) + '</option>').join('');
                 const vol = p.scope && p.scope.volume;
@@ -11182,7 +11318,7 @@
                 await this.pushScopeNav('', []);
             } catch (err) {
                 if (this.pushState !== p) return;
-                dirsEl.innerHTML = '<div class="m3u8-push-scope-empty">读取存储账号失败：' + Utils.escapeHTML(String(err.message || err)) + '</div>';
+                dirsEl.innerHTML = '<div class="m3u8-push-scope-empty">' + Utils.escapeHTML(String(err.message || err)) + '</div>';
                 hint.textContent = '';
             }
         }
@@ -15701,7 +15837,7 @@
                 }
             }
         });
-        console.log('ARK视频下载器 v0.15 已启动（推送立即提交并中止后台匹配、作者文件夹匹配单次请求+限时实时发现、悬浮窗自定义控制条位于视频下方、PotPlayer播放按钮、hls.js 1.7.5 与坏流诊断）');
+        console.log('ARK视频下载器 v0.16 已启动（修复手动选择推送文件夹误报没有可用存储账号：放宽账号接口超时、显示真实失败原因并支持重试、打开选择器强制刷新账号、仅 115 网页 Cookie 账号时给出明确提示）');
     }
 
     document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
